@@ -1,0 +1,22 @@
+{
+  "meetingTitle": "Meet - abc-defg-hij",
+  "meetingCode": "abc-defg-hij",
+  "date": "2026-09-09",
+  "generatedAt": "2026-09-09T22:00:00.000Z",
+  "utterances": [
+    {
+      "id": "1788990000000-sample1",
+      "speaker": "Alice Smith",
+      "avatar": "https://lh3.googleusercontent.com/a/default-user=s192-c-mo",
+      "timestamp": "14:50:00",
+      "text": "Let's look at the implementation plan and make sure the requirements are covered."
+    },
+    {
+      "id": "1788990005000-sample2",
+      "speaker": "Bob Jones",
+      "avatar": "https://lh3.googleusercontent.com/a/default-user=s192-c-mo",
+      "timestamp": "14:50:08",
+      "text": "Agreed, we can test the new pipeline against our benchmark datasets."
+    }
+  ]
+}

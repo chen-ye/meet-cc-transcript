@@ -1,0 +1,46 @@
+{
+  "role": "RootWebArea",
+  "name": "Meet - abc-defg-hij",
+  "children": [
+    {
+      "role": "region",
+      "name": "Call controls",
+      "children": [
+        {
+          "role": "button",
+          "name": "Turn off microphone (⌘ + d)",
+          "pressed": true
+        },
+        {
+          "role": "button",
+          "name": "Turn off camera (⌘ + e)",
+          "pressed": true
+        },
+        {
+          "role": "button",
+          "name": "Turn off captions (c)",
+          "pressed": true
+        },
+        {
+          "role": "button",
+          "name": "Leave call",
+          "pressed": false
+        }
+      ]
+    },
+    {
+      "role": "region",
+      "name": "Captions",
+      "children": [
+        {
+          "role": "generic",
+          "name": "Alice Smith: Let's look at the implementation plan and make sure the requirements are covered."
+        },
+        {
+          "role": "generic",
+          "name": "Bob Jones: Agreed, we can test the new pipeline against our benchmark datasets."
+        }
+      ]
+    }
+  ]
+}
