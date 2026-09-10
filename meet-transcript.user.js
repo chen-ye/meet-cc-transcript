@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google Meet Auto-Captions & Transcript Recorder
 // @namespace    https://github.com/cye/meet-transcript
-// @version      1.5.1
+// @version      1.6.0
 // @description  Encapsulated Web Component with IndexedDB session persistence, history browser, batch pruning, and split-resilient caption streaming.
 // @author       cye
 // @match        https://meet.google.com/*
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.5.1';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.6.0';
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
 
@@ -109,6 +109,64 @@
     }
   }
 
+  // --- Title & Filename Utilities ---
+  function cleanMeetingTitle(rawTitle, meetingCode) {
+    if (!rawTitle) return '';
+    let clean = String(rawTitle).trim();
+    // Strip common Google Meet prefixes & suffixes:
+    // "Meet - Design Retrospective" -> "Design Retrospective"
+    // "Google Meet - Design Retrospective" -> "Design Retrospective"
+    // "Design Retrospective - Google Meet" -> "Design Retrospective"
+    clean = clean.replace(/^Google Meet\s*[-–—:]?\s*/i, '');
+    clean = clean.replace(/^Meet\s*[-–—:]\s*/i, '');
+    clean = clean.replace(/\s*[-–—:]\s*Google Meet$/i, '');
+    clean = clean.replace(/\s*[-–—:]\s*Meet$/i, '');
+    clean = clean.trim();
+
+    const code = (meetingCode || '').toLowerCase().trim();
+    if (!clean || clean.toLowerCase() === 'google meet' || clean.toLowerCase() === 'meet' || (code && clean.toLowerCase() === code)) {
+      return '';
+    }
+    return clean;
+  }
+
+  function resolveMeetingTitle(meetingCode) {
+    const code = meetingCode || (typeof state !== 'undefined' ? state?.meetingCode : '') || '';
+
+    // 1. Google Meet DOM event title element in top-left bar
+    const domEl = document.querySelector('[jsname="NeC6gb"]') || document.querySelector('.u6vdEc');
+    if (domEl) {
+      const domText = cleanMeetingTitle(domEl.textContent, code);
+      if (domText) return domText;
+    }
+
+    // 2. Parse document.title
+    if (document.title) {
+      const docText = cleanMeetingTitle(document.title, code);
+      if (docText) return docText;
+    }
+
+    return '';
+  }
+
+  function getExportFilename(session, ext) {
+    const code = session?.meetingCode || 'meet-call';
+    const rawTitle = session?.title || '';
+    const cleanTitle = cleanMeetingTitle(rawTitle, code);
+    const dateStr = session?.startTime ? getDateString(new Date(session.startTime)) : getDateString();
+
+    if (cleanTitle) {
+      // Sanitize filename: replace invalid chars with hyphen and coalesce multiple hyphens
+      const safeTitle = cleanTitle
+        .replace(/[/\\?%*:|"<>#~&`$!=+@{}[\];]/g, '-')
+        .replace(/\s+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '');
+      return `${safeTitle}_${code}_${dateStr}.${ext}`;
+    }
+    return `${code}_transcript_${dateStr}.${ext}`;
+  }
+
   // ==========================================
   // IndexedDB Storage Layer (MeetDB)
   // ==========================================
@@ -163,6 +221,35 @@
         console.warn('[MeetTranscript] saveSession falling back to localStorage:', err);
         this._saveFallback(session);
       }
+    },
+
+    async updateSessionTitle(id, title) {
+      if (!id || !title) return;
+      try {
+        const db = await this.getDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(this.STORE_NAME, 'readwrite');
+          const store = tx.objectStore(this.STORE_NAME);
+          const req = store.get(id);
+          req.onsuccess = () => {
+            const session = req.result;
+            if (session) {
+              session.title = title;
+              const putReq = store.put(session);
+              putReq.onsuccess = () => resolve(session);
+              putReq.onerror = () => reject(putReq.error);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+        });
+      } catch (err) {
+        console.warn('[MeetTranscript] updateSessionTitle error:', err);
+      }
+      this._updateTitleFallback(id, title);
     },
 
     async getSession(id) {
@@ -415,6 +502,17 @@
         let index = JSON.parse(localStorage.getItem('meet_session_index') || '[]');
         index = index.filter(x => x !== id);
         localStorage.setItem('meet_session_index', JSON.stringify(index));
+      } catch {}
+    },
+    _updateTitleFallback(id, title) {
+      try {
+        const key = `meet_session_${id}`;
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const session = JSON.parse(raw);
+          session.title = title;
+          localStorage.setItem(key, JSON.stringify(session));
+        }
       } catch {}
     }
   };
@@ -1075,7 +1173,7 @@
       this.shadowRoot.getElementById('btn-inspect-dl-vtt')?.addEventListener('click', () => {
         if (!this._inspectedSession) return;
         const vtt = formatSessionWebVTT(this._inspectedSession);
-        downloadFile(`${this._inspectedSession.meetingCode || 'meet'}_${this._inspectedSession.id}.vtt`, vtt, 'text/vtt;charset=utf-8');
+        downloadFile(getExportFilename(this._inspectedSession, 'vtt'), vtt, 'text/vtt;charset=utf-8');
         this.showToast('Past WebVTT downloaded.');
       });
 
@@ -1088,14 +1186,14 @@
       this.shadowRoot.getElementById('btn-inspect-dl')?.addEventListener('click', () => {
         if (!this._inspectedSession) return;
         const md = formatSessionMarkdown(this._inspectedSession);
-        downloadFile(`${this._inspectedSession.meetingCode || 'meet'}_${this._inspectedSession.id}.md`, md, 'text/markdown');
+        downloadFile(getExportFilename(this._inspectedSession, 'md'), md, 'text/markdown');
         this.showToast('Past transcript downloaded.');
       });
 
       this.shadowRoot.getElementById('btn-inspect-dl-json')?.addEventListener('click', () => {
         if (!this._inspectedSession) return;
         const json = formatSessionJSON(this._inspectedSession);
-        downloadFile(`${this._inspectedSession.meetingCode || 'meet'}_${this._inspectedSession.id}.json`, json, 'application/json');
+        downloadFile(getExportFilename(this._inspectedSession, 'json'), json, 'application/json');
         this.showToast('Past JSON downloaded.');
       });
     }
@@ -1154,8 +1252,8 @@
           if (!this._searchFilter) return true;
           const q = this._searchFilter.toLowerCase().trim();
           const code = (s.meetingCode || '').toLowerCase();
-          const title = (s.title || '').toLowerCase();
-          return code.includes(q) || title.includes(q);
+          const cleanT = cleanMeetingTitle(s.title, s.meetingCode).toLowerCase();
+          return code.includes(q) || cleanT.includes(q);
         });
 
         const delBtn = this.shadowRoot.getElementById('btn-delete-selected');
@@ -1206,11 +1304,13 @@
             this.renderHistoryList();
           });
 
-          const displayName = s.title && s.title !== 'Google Meet' ? s.title : (s.meetingCode || s.id);
+          const cleanT = cleanMeetingTitle(s.title, s.meetingCode);
+          const displayName = cleanT || s.meetingCode || s.id;
           const titleSpan = document.createElement('span');
           titleSpan.className = 'session-title-text';
           titleSpan.style.cssText = 'color: #8ab4f8; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
           titleSpan.textContent = displayName;
+          titleSpan.title = displayName;
           titleSpan.addEventListener('click', (e) => {
             e.preventDefault();
             inspectHandler();
@@ -1219,7 +1319,7 @@
           label.appendChild(chk);
           label.appendChild(titleSpan);
 
-          if (s.meetingCode && s.title && s.title !== s.meetingCode) {
+          if (cleanT && s.meetingCode && cleanT.toLowerCase() !== s.meetingCode.toLowerCase()) {
             const codeSpan = document.createElement('span');
             codeSpan.style.cssText = 'color: #9aa0a6; font-size: 11px;';
             codeSpan.textContent = `(${s.meetingCode})`;
@@ -1251,15 +1351,11 @@
 
           // Preview
           if (s.preview) {
-            const previewDiv = document.createElement('div');
-            previewDiv.className = 'history-preview';
-            previewDiv.title = 'Click to view full transcript';
-            previewDiv.textContent = s.preview;
-            previewDiv.addEventListener('click', (e) => {
-              e.preventDefault();
-              inspectHandler();
-            });
-            card.appendChild(previewDiv);
+            const prev = document.createElement('div');
+            prev.className = 'history-preview';
+            prev.textContent = s.preview;
+            prev.addEventListener('click', inspectHandler);
+            card.appendChild(prev);
           }
 
           // Actions
@@ -1267,8 +1363,8 @@
           actions.className = 'history-actions';
 
           const btnInspect = document.createElement('button');
-          btnInspect.className = 'hud-btn btn-inspect';
-          btnInspect.textContent = '👁️ View';
+          btnInspect.className = 'hud-btn';
+          btnInspect.textContent = '🔍 View';
           btnInspect.addEventListener('click', inspectHandler);
           actions.appendChild(btnInspect);
 
@@ -1293,7 +1389,7 @@
             const fullSession = await MeetDB.getSession(s.id);
             if (fullSession) {
               const vtt = formatSessionWebVTT(fullSession);
-              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.vtt`, vtt, 'text/vtt;charset=utf-8');
+              downloadFile(getExportFilename(fullSession, 'vtt'), vtt, 'text/vtt;charset=utf-8');
               this.showToast('WebVTT downloaded.');
             }
           });
@@ -1320,7 +1416,7 @@
             const fullSession = await MeetDB.getSession(s.id);
             if (fullSession) {
               const md = formatSessionMarkdown(fullSession);
-              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.md`, md, 'text/markdown');
+              downloadFile(getExportFilename(fullSession, 'md'), md, 'text/markdown');
               this.showToast('Markdown downloaded.');
             }
           });
@@ -1334,7 +1430,7 @@
             const fullSession = await MeetDB.getSession(s.id);
             if (fullSession) {
               const json = formatSessionJSON(fullSession);
-              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.json`, json, 'application/json');
+              downloadFile(getExportFilename(fullSession, 'json'), json, 'application/json');
               this.showToast('JSON downloaded.');
             }
           });
@@ -1376,9 +1472,13 @@
       historyContainer.style.display = 'none';
       inspectContainer.style.display = 'flex';
 
-      const displayName = session.title && session.title !== 'Google Meet' ? session.title : (session.meetingCode || 'Meet');
+      const cleanT = cleanMeetingTitle(session.title, session.meetingCode);
+      const displayName = cleanT || session.meetingCode || 'Meet';
       const lineCount = (session.utterances || []).length;
-      inspectTitle.textContent = `${displayName} (${lineCount} lines)`;
+      const subtitle = cleanT && session.meetingCode && cleanT.toLowerCase() !== session.meetingCode.toLowerCase()
+        ? ` (${session.meetingCode})`
+        : '';
+      inspectTitle.textContent = `${displayName}${subtitle} · ${lineCount} lines`;
       inspectTitle.title = `${displayName} (${session.meetingCode || ''})`;
       inspectBody.replaceChildren();
 
@@ -1523,7 +1623,7 @@
     sessionId: null,
     sessionStartTime: null,
     meetingCode: window.location.pathname.replace(/^\/+/, '').split('?')[0] || 'meet-call',
-    meetingTitle: document.title || 'Google Meet',
+    meetingTitle: resolveMeetingTitle() || document.title || 'Google Meet',
     transcript: [], // Array of { id, speaker, avatar, timestamp, text }
     seenElementMap: new WeakMap(), // Element -> { entry, speaker }
     captionsActive: false,
@@ -1547,10 +1647,14 @@
     if (!state.sessionId) return;
     if (!state.transcript || state.transcript.length === 0) return;
     state.lastUpdated = Date.now();
+    const resolvedTitle = resolveMeetingTitle(state.meetingCode);
+    if (resolvedTitle) {
+      state.meetingTitle = resolvedTitle;
+    }
     const sessionData = {
       id: state.sessionId,
       meetingCode: state.meetingCode,
-      title: document.title || state.meetingTitle,
+      title: state.meetingTitle || document.title || 'Google Meet',
       startTime: state.sessionStartTime,
       lastUpdated: state.lastUpdated,
       utteranceCount: state.transcript.length,
@@ -1559,9 +1663,42 @@
     await MeetDB.saveSession(sessionData);
   }
 
+  // --- Title Observer & Auto-Sync ---
+  let titleObserver = null;
+  function setupTitleObserver() {
+    function checkAndUpdate() {
+      const resolved = resolveMeetingTitle(state.meetingCode);
+      if (resolved && resolved !== state.meetingTitle) {
+        state.meetingTitle = resolved;
+        if (state.sessionId) {
+          MeetDB.updateSessionTitle(state.sessionId, resolved);
+        }
+        if (state.hudElement && typeof state.hudElement.refreshHistory === 'function') {
+          state.hudElement.refreshHistory();
+        }
+      }
+    }
+
+    checkAndUpdate();
+
+    const titleNode = document.querySelector('title');
+    if (!titleObserver && titleNode && window.MutationObserver) {
+      titleObserver = new MutationObserver(() => {
+        checkAndUpdate();
+      });
+      titleObserver.observe(titleNode, { subtree: true, characterData: true, childList: true });
+    }
+
+    // Staged fallbacks for late single-page-app title hydration
+    setTimeout(checkAndUpdate, 1000);
+    setTimeout(checkAndUpdate, 2500);
+    setTimeout(checkAndUpdate, 5000);
+    setTimeout(checkAndUpdate, 10000);
+  }
+
   async function initSession() {
     state.meetingCode = window.location.pathname.replace(/^\/+/, '').split('?')[0] || 'meet-call';
-    state.meetingTitle = document.title || 'Google Meet';
+    state.meetingTitle = resolveMeetingTitle(state.meetingCode) || state.meetingCode;
 
     // Migrate any legacy localStorage or sessionStorage records first
     await MeetDB.migrateLegacyStorage();
@@ -1589,6 +1726,9 @@
       state.sessionStartTime = activeSession.startTime || Date.now();
       state.transcript = activeSession.utterances || [];
       state.lastUpdated = Date.now();
+      if (activeSession.title && activeSession.title !== 'Google Meet') {
+        state.meetingTitle = activeSession.title;
+      }
       console.log(`[MeetTranscript] Resumed existing session ${state.sessionId} with ${state.transcript.length} utterances.`);
     } else {
       const now = Date.now();
@@ -1612,6 +1752,7 @@
     }
 
     sessionStorage.setItem('gmeet_active_session_id', state.sessionId);
+    setupTitleObserver();
     if (state.transcript.length > 0) {
       await persistSessionNow();
     }
@@ -1839,8 +1980,9 @@
   // --- Export Formatters ---
   function formatSessionMarkdown(session) {
     const lines = [];
-    const title = session.title || 'Google Meet';
     const code = session.meetingCode || 'meet-call';
+    const cleanT = cleanMeetingTitle(session.title, code);
+    const title = cleanT ? `${cleanT} (${code})` : (session.title || code);
     const dateStr = session.startTime ? getDateString(new Date(session.startTime)) : getDateString();
     const utterances = session.utterances || [];
 
@@ -1865,10 +2007,12 @@
   }
 
   function formatSessionJSON(session) {
+    const code = session.meetingCode || 'meet-call';
+    const cleanT = cleanMeetingTitle(session.title, code);
     const out = {
       sessionId: session.id,
-      meetingTitle: session.title || 'Google Meet',
-      meetingCode: session.meetingCode || 'meet-call',
+      meetingTitle: cleanT || session.title || 'Google Meet',
+      meetingCode: code,
       startTime: session.startTime,
       lastUpdated: session.lastUpdated,
       generatedAt: new Date().toISOString(),
@@ -1967,7 +2111,7 @@
       const currentSessionData = {
         id: state.sessionId,
         meetingCode: state.meetingCode,
-        title: document.title || state.meetingTitle,
+        title: state.meetingTitle || resolveMeetingTitle(state.meetingCode) || document.title,
         startTime: state.sessionStartTime,
         lastUpdated: state.lastUpdated,
         utterances: state.transcript
@@ -1981,15 +2125,15 @@
         navigator.clipboard.writeText(vtt).then(() => hud.showToast('WebVTT copied for Anarlog!'));
       } else if (format === 'download-vtt') {
         const vtt = formatSessionWebVTT(currentSessionData);
-        downloadFile(`${state.meetingCode}_transcript_${getDateString()}.vtt`, vtt, 'text/vtt;charset=utf-8');
+        downloadFile(getExportFilename(currentSessionData, 'vtt'), vtt, 'text/vtt;charset=utf-8');
         hud.showToast('WebVTT downloaded.');
       } else if (format === 'download-markdown') {
         const md = formatSessionMarkdown(currentSessionData);
-        downloadFile(`${state.meetingCode}_transcript_${getDateString()}.md`, md, 'text/markdown');
+        downloadFile(getExportFilename(currentSessionData, 'md'), md, 'text/markdown');
         hud.showToast('Markdown downloaded.');
       } else if (format === 'download-json') {
         const json = formatSessionJSON(currentSessionData);
-        downloadFile(`${state.meetingCode}_transcript_${getDateString()}.json`, json, 'application/json');
+        downloadFile(getExportFilename(currentSessionData, 'json'), json, 'application/json');
         hud.showToast('JSON downloaded.');
       }
     });
@@ -2001,10 +2145,12 @@
   // --- Flush on Page Hide / Unload ---
   function flushSessionSync() {
     if (!state.sessionId || !state.transcript || state.transcript.length === 0) return;
+    const resolvedTitle = resolveMeetingTitle(state.meetingCode);
+    if (resolvedTitle) state.meetingTitle = resolvedTitle;
     const sessionData = {
       id: state.sessionId,
       meetingCode: state.meetingCode,
-      title: document.title || state.meetingTitle,
+      title: state.meetingTitle || document.title || 'Google Meet',
       startTime: state.sessionStartTime,
       lastUpdated: Date.now(),
       utteranceCount: state.transcript.length,
@@ -2028,6 +2174,7 @@
     mountHUD();
     ensureCaptionsOn();
     setupCaptionObserver();
+    setupTitleObserver();
 
     // Lightweight periodic check (3s): ensures captions are enabled and observer is active
     // Does NOT use document.body subtree observers to avoid DOM mutation loops and high CPU/RAM usage
