@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google Meet Auto-Captions & Transcript Recorder
 // @namespace    https://github.com/cye/meet-transcript
-// @version      1.6.0
+// @version      1.6.1
 // @description  Encapsulated Web Component with IndexedDB session persistence, history browser, batch pruning, and split-resilient caption streaming.
 // @author       cye
 // @match        https://meet.google.com/*
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.6.0';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.6.1';
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
 
@@ -130,8 +130,14 @@
     return clean;
   }
 
+  function getMeetingCode() {
+    return (typeof window !== 'undefined' && window.location && window.location.pathname)
+      ? window.location.pathname.replace(/^\/+/, '').split('?')[0]
+      : '';
+  }
+
   function resolveMeetingTitle(meetingCode) {
-    const code = meetingCode || (typeof state !== 'undefined' ? state?.meetingCode : '') || '';
+    const code = meetingCode || getMeetingCode();
 
     // 1. Google Meet DOM event title element in top-left bar
     const domEl = document.querySelector('[jsname="NeC6gb"]') || document.querySelector('.u6vdEc');
@@ -1619,11 +1625,12 @@
   // ==========================================
   // Core Recorder Engine with Session Persistence
   // ==========================================
+  const initialMeetingCode = getMeetingCode() || 'meet-call';
   const state = {
     sessionId: null,
     sessionStartTime: null,
-    meetingCode: window.location.pathname.replace(/^\/+/, '').split('?')[0] || 'meet-call',
-    meetingTitle: resolveMeetingTitle() || document.title || 'Google Meet',
+    meetingCode: initialMeetingCode,
+    meetingTitle: resolveMeetingTitle(initialMeetingCode) || document.title || 'Google Meet',
     transcript: [], // Array of { id, speaker, avatar, timestamp, text }
     seenElementMap: new WeakMap(), // Element -> { entry, speaker }
     captionsActive: false,
@@ -1697,7 +1704,7 @@
   }
 
   async function initSession() {
-    state.meetingCode = window.location.pathname.replace(/^\/+/, '').split('?')[0] || 'meet-call';
+    state.meetingCode = getMeetingCode() || 'meet-call';
     state.meetingTitle = resolveMeetingTitle(state.meetingCode) || state.meetingCode;
 
     // Migrate any legacy localStorage or sessionStorage records first
