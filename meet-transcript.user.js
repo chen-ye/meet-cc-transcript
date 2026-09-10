@@ -12,6 +12,7 @@
 (function () {
   'use strict';
 
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.5.0';
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
 
@@ -634,6 +635,29 @@
           font-size: 10px;
         }
 
+        .drawer-header-actions {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        }
+
+        .version-badge {
+          font-size: 11px;
+          color: #9aa0a6;
+          background: rgba(255, 255, 255, 0.06);
+          border: 1px solid rgba(255, 255, 255, 0.1);
+          border-radius: 10px;
+          padding: 2px 7px;
+          font-weight: 500;
+          letter-spacing: 0.3px;
+          user-select: none;
+        }
+
+        .hud-version-badge {
+          font-size: 10px;
+          padding: 1px 6px;
+        }
+
         .drawer-body {
           flex: 1;
           overflow-y: auto;
@@ -848,6 +872,7 @@
         <div class="hud-pill">
           <div id="status-dot" class="status-dot ${this._captionsActive ? '' : 'off'}" title="${this._captionsActive ? 'Captions ON' : 'Captions OFF'}"></div>
           <span id="entry-count" class="entry-count">${this._transcript.length} lines</span>
+          <span class="version-badge hud-version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
           <button id="btn-toggle-drawer" class="hud-btn" title="Open live transcript viewer">👁️ View</button>
           <button id="btn-copy-vtt" class="hud-btn primary" title="Copy WebVTT transcript for Anarlog import">📋 VTT</button>
           <button id="btn-download-vtt" class="hud-btn" title="Download WebVTT file for Anarlog import">📥 VTT</button>
@@ -867,6 +892,7 @@
               </button>
             </div>
             <div class="drawer-header-actions">
+              <span class="version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
               <button id="btn-close-drawer" class="hud-btn" title="Close drawer">✕ Close</button>
             </div>
           </div>
