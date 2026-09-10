@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google Meet Auto-Captions & Transcript Recorder
 // @namespace    https://github.com/cye/meet-transcript
-// @version      1.5.0
+// @version      1.5.1
 // @description  Encapsulated Web Component with IndexedDB session persistence, history browser, batch pruning, and split-resilient caption streaming.
 // @author       cye
 // @match        https://meet.google.com/*
@@ -12,35 +12,47 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.5.0';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.5.1';
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
 
   // --- Trusted Types Helper (Google Meet CSP Compliance) ---
   const ttPolicy = (function () {
-    if (typeof window !== 'undefined' && window.trustedTypes && window.trustedTypes.createPolicy) {
+    if (typeof window === 'undefined' || !window.trustedTypes) return null;
+    if (window.__meet_transcript_tt_policy) return window.__meet_transcript_tt_policy;
+    try {
+      const p = window.trustedTypes.createPolicy('meet-transcript-policy-v' + Math.random().toString(36).slice(2), {
+        createHTML: (s) => s
+      });
+      window.__meet_transcript_tt_policy = p;
+      return p;
+    } catch {
       try {
-        return window.trustedTypes.createPolicy('meet-transcript-policy-v5', {
+        if (window.trustedTypes.defaultPolicy) {
+          return window.trustedTypes.defaultPolicy;
+        }
+        return window.trustedTypes.createPolicy('default', {
           createHTML: (s) => s
         });
       } catch {
-        try {
-          return window.trustedTypes.createPolicy('default', {
-            createHTML: (s) => s
-          });
-        } catch {
-          return null;
-        }
+        return null;
       }
     }
-    return null;
   })();
 
   function safeSetHTML(element, htmlString) {
     if (ttPolicy) {
-      element.innerHTML = ttPolicy.createHTML(htmlString);
-    } else {
+      try {
+        element.innerHTML = ttPolicy.createHTML(htmlString);
+        return;
+      } catch (e) {
+        console.warn('[MeetTranscript] ttPolicy.createHTML failed:', e);
+      }
+    }
+    try {
       element.innerHTML = htmlString;
+    } catch (e) {
+      console.warn('[MeetTranscript] element.innerHTML assignment blocked by CSP:', e);
     }
   }
 
@@ -89,7 +101,12 @@
   function formatDateTime(ms) {
     if (!ms) return '';
     const d = new Date(ms);
-    return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    if (isNaN(d.getTime())) return '';
+    try {
+      return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    } catch {
+      return '';
+    }
   }
 
   // ==========================================
@@ -229,8 +246,10 @@
         let preview = '';
         if (utterances.length > 0) {
           const first = utterances[0];
-          const textPreview = first.text.length > 80 ? `${first.text.substring(0, 80)}…` : first.text;
-          preview = `${first.speaker}: "${textPreview}"`;
+          const text = (first && typeof first.text === 'string') ? first.text : '';
+          const speaker = (first && first.speaker) ? String(first.speaker) : 'Speaker';
+          const textPreview = text.length > 80 ? `${text.substring(0, 80)}…` : text;
+          preview = text ? `${speaker}: "${textPreview}"` : '';
         }
         return {
           id: s.id,
@@ -1114,6 +1133,15 @@
         this.renderHistoryList();
       } catch (err) {
         console.error('[MeetTranscript] Failed to load history:', err);
+        const body = this.shadowRoot.getElementById('history-body');
+        if (body) {
+          body.replaceChildren();
+          const errEl = document.createElement('div');
+          errEl.className = 'empty-state';
+          errEl.style.color = '#ea4335';
+          errEl.textContent = `Error loading history: ${err?.message || err}`;
+          body.appendChild(errEl);
+        }
       }
     }
 
@@ -1121,145 +1149,220 @@
       const body = this.shadowRoot.getElementById('history-body');
       if (!body) return;
 
-      const filtered = this._historySessions.filter(s => {
-        if (!this._searchFilter) return true;
-        return (s.meetingCode && s.meetingCode.toLowerCase().includes(this._searchFilter)) ||
-               (s.title && s.title.toLowerCase().includes(this._searchFilter));
-      });
+      try {
+        const filtered = this._historySessions.filter(s => {
+          if (!this._searchFilter) return true;
+          const q = this._searchFilter.toLowerCase().trim();
+          const code = (s.meetingCode || '').toLowerCase();
+          const title = (s.title || '').toLowerCase();
+          return code.includes(q) || title.includes(q);
+        });
 
-      const delBtn = this.shadowRoot.getElementById('btn-delete-selected');
-      if (delBtn) {
-        const count = this._selectedSessionIds.size;
-        delBtn.disabled = count === 0;
-        delBtn.textContent = `🗑️ Delete (${count})`;
-      }
+        const delBtn = this.shadowRoot.getElementById('btn-delete-selected');
+        if (delBtn) {
+          const count = this._selectedSessionIds.size;
+          delBtn.disabled = count === 0;
+          delBtn.textContent = `🗑️ Delete (${count})`;
+        }
 
-      if (!filtered.length) {
-        safeSetHTML(body, '<div class="empty-state">No saved sessions found.</div>');
-        return;
-      }
+        if (!filtered.length) {
+          body.replaceChildren();
+          const empty = document.createElement('div');
+          empty.className = 'empty-state';
+          empty.textContent = this._searchFilter ? 'No matching transcripts found.' : 'No saved sessions found.';
+          body.appendChild(empty);
+          return;
+        }
 
-      body.innerHTML = '';
-      for (const s of filtered) {
-        const card = document.createElement('div');
-        card.className = 'history-card';
-        const isChecked = this._selectedSessionIds.has(s.id);
-        const displayName = s.title && s.title !== 'Google Meet' ? s.title : (s.meetingCode || s.id);
-        const codeSubtitle = s.meetingCode && s.title && s.title !== s.meetingCode ? `<span style="color: #9aa0a6; font-size: 11px;">(${escapeHTML(s.meetingCode)})</span>` : '';
+        body.replaceChildren();
+        for (const s of filtered) {
+          const card = document.createElement('div');
+          card.className = 'history-card';
 
-        const cardHTML = `
-          <div class="history-header">
-            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; min-width: 0;">
-              <input type="checkbox" class="session-chk" data-id="${s.id}" ${isChecked ? 'checked' : ''} />
-              <span class="session-title-text" style="color: #8ab4f8; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHTML(displayName)}</span>
-              ${codeSubtitle}
-            </label>
-            <span class="badge" style="margin-left: 8px; flex-shrink: 0;">${s.utteranceCount || 0} lines</span>
-          </div>
-          <div class="history-meta">
-            <span>📅 ${formatDateTime(s.startTime)}</span>
-            <span>⏱️ Active: ${formatDateTime(s.lastUpdated)}</span>
-          </div>
-          ${s.preview ? `<div class="history-preview" title="Click to view full transcript">${escapeHTML(s.preview)}</div>` : ''}
-          <div class="history-actions">
-            <button class="hud-btn btn-inspect" data-id="${s.id}">👁️ View</button>
-            <button class="hud-btn primary btn-copy-vtt" data-id="${s.id}" title="Copy WebVTT for Anarlog import">📋 VTT</button>
-            <button class="hud-btn btn-download-vtt" data-id="${s.id}" title="Download WebVTT file for Anarlog">📥 VTT</button>
-            <button class="hud-btn btn-copy" data-id="${s.id}" title="Copy Markdown transcript">📋 MD</button>
-            <button class="hud-btn btn-download-md" data-id="${s.id}" title="Download Markdown file">📥 MD</button>
-            <button class="hud-btn btn-download-json" data-id="${s.id}" title="Download JSON file">📥 JSON</button>
-            <button class="hud-btn danger btn-discard" data-id="${s.id}">🗑️ Discard</button>
-          </div>
-        `;
-        safeSetHTML(card, cardHTML);
+          const inspectHandler = async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              this.inspectSession(fullSession);
+            }
+          };
 
-        // Checkbox toggle
-        card.querySelector('.session-chk')?.addEventListener('change', (e) => {
-          if (e.target.checked) {
-            this._selectedSessionIds.add(s.id);
-          } else {
-            this._selectedSessionIds.delete(s.id);
+          // Header
+          const header = document.createElement('div');
+          header.className = 'history-header';
+
+          const label = document.createElement('label');
+          label.style.cssText = 'display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; min-width: 0;';
+
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.className = 'session-chk';
+          chk.checked = this._selectedSessionIds.has(s.id);
+          chk.addEventListener('change', (e) => {
+            if (e.target.checked) {
+              this._selectedSessionIds.add(s.id);
+            } else {
+              this._selectedSessionIds.delete(s.id);
+            }
+            this.renderHistoryList();
+          });
+
+          const displayName = s.title && s.title !== 'Google Meet' ? s.title : (s.meetingCode || s.id);
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'session-title-text';
+          titleSpan.style.cssText = 'color: #8ab4f8; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+          titleSpan.textContent = displayName;
+          titleSpan.addEventListener('click', (e) => {
+            e.preventDefault();
+            inspectHandler();
+          });
+
+          label.appendChild(chk);
+          label.appendChild(titleSpan);
+
+          if (s.meetingCode && s.title && s.title !== s.meetingCode) {
+            const codeSpan = document.createElement('span');
+            codeSpan.style.cssText = 'color: #9aa0a6; font-size: 11px;';
+            codeSpan.textContent = `(${s.meetingCode})`;
+            label.appendChild(codeSpan);
           }
-          this.renderHistoryList();
-        });
 
-        // Inspect session
-        const inspectHandler = async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            this.inspectSession(fullSession);
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.style.cssText = 'margin-left: 8px; flex-shrink: 0;';
+          badge.textContent = `${s.utteranceCount || 0} lines`;
+
+          header.appendChild(label);
+          header.appendChild(badge);
+          card.appendChild(header);
+
+          // Meta
+          const meta = document.createElement('div');
+          meta.className = 'history-meta';
+
+          const startSpan = document.createElement('span');
+          startSpan.textContent = `📅 ${formatDateTime(s.startTime)}`;
+          meta.appendChild(startSpan);
+
+          const activeSpan = document.createElement('span');
+          activeSpan.textContent = `⏱️ Active: ${formatDateTime(s.lastUpdated)}`;
+          meta.appendChild(activeSpan);
+
+          card.appendChild(meta);
+
+          // Preview
+          if (s.preview) {
+            const previewDiv = document.createElement('div');
+            previewDiv.className = 'history-preview';
+            previewDiv.title = 'Click to view full transcript';
+            previewDiv.textContent = s.preview;
+            previewDiv.addEventListener('click', (e) => {
+              e.preventDefault();
+              inspectHandler();
+            });
+            card.appendChild(previewDiv);
           }
-        };
 
-        card.querySelector('.btn-inspect')?.addEventListener('click', inspectHandler);
-        card.querySelector('.session-title-text')?.addEventListener('click', (e) => {
-          e.preventDefault();
-          inspectHandler();
-        });
-        card.querySelector('.history-preview')?.addEventListener('click', (e) => {
-          e.preventDefault();
-          inspectHandler();
-        });
+          // Actions
+          const actions = document.createElement('div');
+          actions.className = 'history-actions';
 
-        // Copy VTT
-        card.querySelector('.btn-copy-vtt')?.addEventListener('click', async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            const vtt = formatSessionWebVTT(fullSession);
-            navigator.clipboard.writeText(vtt).then(() => this.showToast('WebVTT copied for Anarlog!'));
-          }
-        });
+          const btnInspect = document.createElement('button');
+          btnInspect.className = 'hud-btn btn-inspect';
+          btnInspect.textContent = '👁️ View';
+          btnInspect.addEventListener('click', inspectHandler);
+          actions.appendChild(btnInspect);
 
-        // Download VTT
-        card.querySelector('.btn-download-vtt')?.addEventListener('click', async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            const vtt = formatSessionWebVTT(fullSession);
-            downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.vtt`, vtt, 'text/vtt;charset=utf-8');
-            this.showToast('WebVTT downloaded.');
-          }
-        });
+          const btnCopyVtt = document.createElement('button');
+          btnCopyVtt.className = 'hud-btn primary btn-copy-vtt';
+          btnCopyVtt.title = 'Copy WebVTT for Anarlog import';
+          btnCopyVtt.textContent = '📋 VTT';
+          btnCopyVtt.addEventListener('click', async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              const vtt = formatSessionWebVTT(fullSession);
+              navigator.clipboard.writeText(vtt).then(() => this.showToast('WebVTT copied for Anarlog!'));
+            }
+          });
+          actions.appendChild(btnCopyVtt);
 
-        // Copy MD
-        card.querySelector('.btn-copy')?.addEventListener('click', async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            const md = formatSessionMarkdown(fullSession);
-            navigator.clipboard.writeText(md).then(() => this.showToast('Transcript copied to clipboard!'));
-          }
-        });
+          const btnDlVtt = document.createElement('button');
+          btnDlVtt.className = 'hud-btn btn-download-vtt';
+          btnDlVtt.title = 'Download WebVTT file for Anarlog';
+          btnDlVtt.textContent = '📥 VTT';
+          btnDlVtt.addEventListener('click', async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              const vtt = formatSessionWebVTT(fullSession);
+              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.vtt`, vtt, 'text/vtt;charset=utf-8');
+              this.showToast('WebVTT downloaded.');
+            }
+          });
+          actions.appendChild(btnDlVtt);
 
-        // Download MD
-        card.querySelector('.btn-download-md')?.addEventListener('click', async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            const md = formatSessionMarkdown(fullSession);
-            downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.md`, md, 'text/markdown');
-            this.showToast('Markdown downloaded.');
-          }
-        });
+          const btnCopyMd = document.createElement('button');
+          btnCopyMd.className = 'hud-btn btn-copy';
+          btnCopyMd.title = 'Copy Markdown transcript';
+          btnCopyMd.textContent = '📋 MD';
+          btnCopyMd.addEventListener('click', async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              const md = formatSessionMarkdown(fullSession);
+              navigator.clipboard.writeText(md).then(() => this.showToast('Transcript copied to clipboard!'));
+            }
+          });
+          actions.appendChild(btnCopyMd);
 
-        // Download JSON
-        card.querySelector('.btn-download-json')?.addEventListener('click', async () => {
-          const fullSession = await MeetDB.getSession(s.id);
-          if (fullSession) {
-            const json = formatSessionJSON(fullSession);
-            downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.json`, json, 'application/json');
-            this.showToast('JSON downloaded.');
-          }
-        });
+          const btnDlMd = document.createElement('button');
+          btnDlMd.className = 'hud-btn btn-download-md';
+          btnDlMd.title = 'Download Markdown file';
+          btnDlMd.textContent = '📥 MD';
+          btnDlMd.addEventListener('click', async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              const md = formatSessionMarkdown(fullSession);
+              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.md`, md, 'text/markdown');
+              this.showToast('Markdown downloaded.');
+            }
+          });
+          actions.appendChild(btnDlMd);
 
-        // Discard single session
-        card.querySelector('.btn-discard')?.addEventListener('click', async () => {
-          if (confirm(`Permanently discard session ${s.meetingCode} (${formatDateTime(s.startTime)})?`)) {
-            await MeetDB.deleteSession(s.id);
-            this._selectedSessionIds.delete(s.id);
-            this.showToast('Session discarded.');
-            await this.refreshHistory();
-          }
-        });
+          const btnDlJson = document.createElement('button');
+          btnDlJson.className = 'hud-btn btn-download-json';
+          btnDlJson.title = 'Download JSON file';
+          btnDlJson.textContent = '📥 JSON';
+          btnDlJson.addEventListener('click', async () => {
+            const fullSession = await MeetDB.getSession(s.id);
+            if (fullSession) {
+              const json = formatSessionJSON(fullSession);
+              downloadFile(`${fullSession.meetingCode || 'meet'}_${fullSession.id}.json`, json, 'application/json');
+              this.showToast('JSON downloaded.');
+            }
+          });
+          actions.appendChild(btnDlJson);
 
-        body.appendChild(card);
+          const btnDiscard = document.createElement('button');
+          btnDiscard.className = 'hud-btn danger btn-discard';
+          btnDiscard.textContent = '🗑️ Discard';
+          btnDiscard.addEventListener('click', async () => {
+            if (confirm(`Permanently discard session ${s.meetingCode} (${formatDateTime(s.startTime)})?`)) {
+              await MeetDB.deleteSession(s.id);
+              this._selectedSessionIds.delete(s.id);
+              this.showToast('Session discarded.');
+              await this.refreshHistory();
+            }
+          });
+          actions.appendChild(btnDiscard);
+
+          card.appendChild(actions);
+          body.appendChild(card);
+        }
+      } catch (err) {
+        console.error('[MeetTranscript] renderHistoryList failed:', err);
+        const errEl = document.createElement('div');
+        errEl.className = 'empty-state';
+        errEl.style.color = '#ea4335';
+        errEl.textContent = `Error rendering sessions: ${err?.message || err}`;
+        body.appendChild(errEl);
       }
     }
 
@@ -1277,28 +1380,52 @@
       const lineCount = (session.utterances || []).length;
       inspectTitle.textContent = `${displayName} (${lineCount} lines)`;
       inspectTitle.title = `${displayName} (${session.meetingCode || ''})`;
-      inspectBody.innerHTML = '';
+      inspectBody.replaceChildren();
 
       const utterances = session.utterances || [];
       if (!utterances.length) {
-        safeSetHTML(inspectBody, '<div class="empty-state">No utterances in this session.</div>');
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = 'No utterances in this session.';
+        inspectBody.appendChild(empty);
         return;
       }
 
       for (const entry of utterances) {
         const card = document.createElement('div');
         card.className = 'entry-card';
-        const cardHTML = `
-          <div class="entry-header">
-            <div class="entry-speaker-group">
-              ${entry.avatar ? `<img class="entry-avatar" src="${entry.avatar}" alt="" />` : ''}
-              <span class="entry-speaker">${escapeHTML(entry.speaker)}</span>
-            </div>
-            <span>${escapeHTML(entry.timestamp)}</span>
-          </div>
-          <div class="entry-text">${escapeHTML(entry.text)}</div>
-        `;
-        safeSetHTML(card, cardHTML);
+
+        const header = document.createElement('div');
+        header.className = 'entry-header';
+
+        const speakerGroup = document.createElement('div');
+        speakerGroup.className = 'entry-speaker-group';
+
+        if (entry.avatar) {
+          const avatar = document.createElement('img');
+          avatar.className = 'entry-avatar';
+          avatar.src = entry.avatar;
+          avatar.alt = '';
+          speakerGroup.appendChild(avatar);
+        }
+
+        const speaker = document.createElement('span');
+        speaker.className = 'entry-speaker';
+        speaker.textContent = entry.speaker || 'Speaker';
+        speakerGroup.appendChild(speaker);
+
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = entry.timestamp || '';
+
+        header.appendChild(speakerGroup);
+        header.appendChild(timeSpan);
+
+        const textDiv = document.createElement('div');
+        textDiv.className = 'entry-text';
+        textDiv.textContent = entry.text || '';
+
+        card.appendChild(header);
+        card.appendChild(textDiv);
         inspectBody.appendChild(card);
       }
     }
@@ -1342,17 +1469,37 @@
           card.className = 'entry-card';
           card.id = `card-${entry.id}`;
 
-          const cardHTML = `
-            <div class="entry-header">
-              <div class="entry-speaker-group">
-                ${entry.avatar ? `<img class="entry-avatar" src="${entry.avatar}" alt="" />` : ''}
-                <span class="entry-speaker">${escapeHTML(entry.speaker)}</span>
-              </div>
-              <span>${escapeHTML(entry.timestamp)}</span>
-            </div>
-            <div class="entry-text">${escapeHTML(entry.text)}</div>
-          `;
-          safeSetHTML(card, cardHTML);
+          const header = document.createElement('div');
+          header.className = 'entry-header';
+
+          const speakerGroup = document.createElement('div');
+          speakerGroup.className = 'entry-speaker-group';
+
+          if (entry.avatar) {
+            const avatar = document.createElement('img');
+            avatar.className = 'entry-avatar';
+            avatar.src = entry.avatar;
+            avatar.alt = '';
+            speakerGroup.appendChild(avatar);
+          }
+
+          const speaker = document.createElement('span');
+          speaker.className = 'entry-speaker';
+          speaker.textContent = entry.speaker || 'Speaker';
+          speakerGroup.appendChild(speaker);
+
+          const timeSpan = document.createElement('span');
+          timeSpan.textContent = entry.timestamp || '';
+
+          header.appendChild(speakerGroup);
+          header.appendChild(timeSpan);
+
+          const textDiv = document.createElement('div');
+          textDiv.className = 'entry-text';
+          textDiv.textContent = entry.text || '';
+
+          card.appendChild(header);
+          card.appendChild(textDiv);
           body.appendChild(card);
           this._renderedCards.set(entry.id, card);
         }
