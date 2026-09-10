@@ -117,7 +117,14 @@
           }
         };
         req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
+        req.onerror = () => {
+          this._dbPromise = null;
+          reject(req.error || new Error('Failed to open IndexedDB'));
+        };
+        req.onblocked = () => {
+          this._dbPromise = null;
+          reject(new Error('IndexedDB open blocked'));
+        };
       });
       return this._dbPromise;
     },
@@ -125,14 +132,17 @@
     async saveSession(session) {
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        return await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readwrite');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.put(session);
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
+      } catch (err) {
+        console.warn('[MeetTranscript] saveSession falling back to localStorage:', err);
         this._saveFallback(session);
       }
     },
@@ -140,14 +150,16 @@
     async getSession(id) {
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        return await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readonly');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.get(id);
           req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
+      } catch (err) {
         return this._getFallback(id);
       }
     },
@@ -155,7 +167,7 @@
     async getLatestSessionForCode(meetingCode) {
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        return await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readonly');
           const store = tx.objectStore(this.STORE_NAME);
           const index = store.index('meetingCode');
@@ -167,57 +179,92 @@
             resolve(sessions[0]);
           };
           req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
+      } catch (err) {
         return this._getLatestFallback(meetingCode);
       }
     },
 
     async listSessions() {
+      let sessions = [];
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        sessions = await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readonly');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.getAll();
-          req.onsuccess = () => {
-            const sessions = req.result || [];
-            sessions.sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0));
-            resolve(sessions.map(s => ({
-              id: s.id,
-              meetingCode: s.meetingCode,
-              title: s.title,
-              startTime: s.startTime,
-              lastUpdated: s.lastUpdated,
-              utteranceCount: s.utterances ? s.utterances.length : (s.utteranceCount || 0)
-            })));
-          };
+          req.onsuccess = () => resolve(req.result || []);
           req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
-        return this._listFallback();
+      } catch (err) {
+        console.warn('[MeetTranscript] listSessions using localStorage fallback:', err);
+        sessions = this._listFallback();
       }
+
+      // Merge any sessions from localStorage fallback not yet in IndexedDB
+      const fallbackSessions = this._listFallback();
+      const existingIds = new Set(sessions.map(s => s.id));
+      for (const fs of fallbackSessions) {
+        if (!existingIds.has(fs.id)) {
+          sessions.push(fs);
+          existingIds.add(fs.id);
+        }
+      }
+
+      // Filter out empty ghost sessions (0 utterances) and sort descending by lastUpdated
+      const validSessions = sessions.filter(s => {
+        const count = s.utterances ? s.utterances.length : (s.utteranceCount || 0);
+        return count > 0;
+      });
+
+      validSessions.sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0));
+
+      return validSessions.map(s => {
+        const utterances = s.utterances || [];
+        let preview = '';
+        if (utterances.length > 0) {
+          const first = utterances[0];
+          const textPreview = first.text.length > 80 ? `${first.text.substring(0, 80)}…` : first.text;
+          preview = `${first.speaker}: "${textPreview}"`;
+        }
+        return {
+          id: s.id,
+          meetingCode: s.meetingCode,
+          title: s.title,
+          startTime: s.startTime,
+          lastUpdated: s.lastUpdated,
+          utteranceCount: utterances.length || (s.utteranceCount || 0),
+          preview
+        };
+      });
     },
 
     async deleteSession(id) {
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readwrite');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.delete(id);
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
-        this._deleteFallback(id);
+      } catch (err) {
+        // Continue to fallback
       }
+      this._deleteFallback(id);
     },
 
     async deleteSessions(ids) {
       try {
         const db = await this.getDB();
-        return new Promise((resolve, reject) => {
+        await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readwrite');
           const store = tx.objectStore(this.STORE_NAME);
           for (const id of ids) {
@@ -225,9 +272,75 @@
           }
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
-      } catch {
-        ids.forEach(id => this._deleteFallback(id));
+      } catch (err) {
+        // Continue to fallback
+      }
+      ids.forEach(id => this._deleteFallback(id));
+    },
+
+    async migrateLegacyStorage() {
+      // 1. Scan sessionStorage for any gmeet_transcript_*
+      try {
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const key = sessionStorage.key(i);
+          if (key && key.startsWith('gmeet_transcript_')) {
+            const code = key.replace('gmeet_transcript_', '');
+            const raw = sessionStorage.getItem(key);
+            if (!raw) continue;
+            const utterances = JSON.parse(raw);
+            if (Array.isArray(utterances) && utterances.length > 0) {
+              const legacyId = `legacy_session_${code}`;
+              const existing = await this.getSession(legacyId);
+              if (!existing) {
+                await this.saveSession({
+                  id: legacyId,
+                  meetingCode: code,
+                  title: `Google Meet (${code})`,
+                  startTime: Date.now() - 3600000,
+                  lastUpdated: Date.now() - 1800000,
+                  utteranceCount: utterances.length,
+                  utterances
+                });
+                console.log(`[MeetTranscript] Migrated legacy sessionStorage transcript for ${code} (${utterances.length} lines)`);
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[MeetTranscript] sessionStorage legacy scan failed:', e);
+      }
+
+      // 2. Scan localStorage for any gmeet_transcript_*
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('gmeet_transcript_')) {
+            const code = key.replace('gmeet_transcript_', '');
+            const raw = localStorage.getItem(key);
+            if (!raw) continue;
+            const utterances = JSON.parse(raw);
+            if (Array.isArray(utterances) && utterances.length > 0) {
+              const legacyId = `legacy_local_${code}`;
+              const existing = await this.getSession(legacyId);
+              if (!existing) {
+                await this.saveSession({
+                  id: legacyId,
+                  meetingCode: code,
+                  title: `Google Meet (${code})`,
+                  startTime: Date.now() - 3600000,
+                  lastUpdated: Date.now() - 1800000,
+                  utteranceCount: utterances.length,
+                  utterances
+                });
+                console.log(`[MeetTranscript] Migrated legacy localStorage transcript for ${code} (${utterances.length} lines)`);
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[MeetTranscript] localStorage legacy scan failed:', e);
       }
     },
 
@@ -268,7 +381,8 @@
               title: s.title,
               startTime: s.startTime,
               lastUpdated: s.lastUpdated,
-              utteranceCount: s.utterances ? s.utterances.length : (s.utteranceCount || 0)
+              utteranceCount: s.utterances ? s.utterances.length : (s.utteranceCount || 0),
+              utterances: s.utterances || []
             });
           }
         }
@@ -306,6 +420,7 @@
     connectedCallback() {
       this.render();
       this.attachListeners();
+      this.refreshHistory();
     }
 
     setCaptionsActive(active) {
@@ -455,6 +570,7 @@
           bottom: 132px;
           left: 20px;
           width: 440px;
+          max-height: calc(100vh - 150px);
           height: 520px;
           background: rgba(32, 33, 36, 0.98);
           backdrop-filter: blur(16px);
@@ -586,23 +702,34 @@
         /* History view styles */
         .history-toolbar {
           display: flex;
-          align-items: center;
-          justify-content: space-between;
+          flex-direction: column;
           padding: 8px 14px;
           background: rgba(255, 255, 255, 0.02);
           border-bottom: 1px solid rgba(255, 255, 255, 0.08);
           gap: 8px;
         }
 
+        .history-toolbar-controls {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+
         .history-search {
-          flex: 1;
+          width: 100%;
+          box-sizing: border-box;
           background: rgba(255, 255, 255, 0.08);
           border: 1px solid rgba(255, 255, 255, 0.12);
           border-radius: 8px;
-          padding: 4px 8px;
+          padding: 6px 10px;
           color: white;
           font-size: 11px;
           outline: none;
+        }
+
+        .history-search:focus {
+          border-color: #8ab4f8;
         }
 
         .history-card {
@@ -632,24 +759,58 @@
           font-size: 11px;
           color: #9aa0a6;
           display: flex;
+          flex-wrap: wrap;
           gap: 8px;
+        }
+
+        .history-preview {
+          font-size: 11px;
+          color: #bdc1c6;
+          background: rgba(0, 0, 0, 0.25);
+          border-left: 2px solid #8ab4f8;
+          padding: 5px 8px;
+          border-radius: 0 4px 4px 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          cursor: pointer;
+        }
+
+        .history-preview:hover {
+          color: #ffffff;
+          background: rgba(0, 0, 0, 0.35);
         }
 
         .history-actions {
           display: flex;
           align-items: center;
+          flex-wrap: wrap;
           gap: 6px;
           margin-top: 4px;
         }
 
         .inspect-bar {
           display: flex;
-          align-items: center;
-          justify-content: space-between;
-          padding: 8px 14px;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px 14px;
           background: rgba(26, 115, 232, 0.15);
           border-bottom: 1px solid rgba(26, 115, 232, 0.3);
           font-size: 12px;
+        }
+
+        .inspect-bar-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+
+        .inspect-bar-actions {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 6px;
         }
 
         .empty-state {
@@ -712,21 +873,25 @@
 
           <div id="history-view-container" style="display: ${this._activeTab === 'history' ? 'flex' : 'none'}; flex-direction: column; flex: 1; overflow: hidden;">
             <div class="history-toolbar">
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer;">
-                <input type="checkbox" id="chk-select-all" />
-                <span>Select All</span>
-              </label>
-              <input type="text" id="history-search" class="history-search" placeholder="Filter by meeting code or title..." />
-              <button id="btn-delete-selected" class="hud-btn danger" disabled title="Delete selected sessions">🗑️ Delete (0)</button>
+              <input type="text" id="history-search" class="history-search" placeholder="🔍 Filter past transcripts by code or title..." />
+              <div class="history-toolbar-controls">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer;">
+                  <input type="checkbox" id="chk-select-all" />
+                  <span>Select All</span>
+                </label>
+                <button id="btn-delete-selected" class="hud-btn danger" disabled title="Delete selected sessions">🗑️ Delete (0)</button>
+              </div>
             </div>
             <div id="history-body" class="drawer-body"></div>
           </div>
 
           <div id="inspect-container" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
             <div class="inspect-bar">
-              <button id="btn-inspect-back" class="hud-btn">← Back</button>
-              <span id="inspect-title" style="font-weight: 600;">Past Session</span>
-              <div style="display: flex; gap: 6px;">
+              <div class="inspect-bar-header">
+                <button id="btn-inspect-back" class="hud-btn">← Back to History</button>
+                <span id="inspect-title" style="font-weight: 600; color: #8ab4f8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Past Session</span>
+              </div>
+              <div class="inspect-bar-actions">
                 <button id="btn-inspect-copy-vtt" class="hud-btn primary" title="Copy WebVTT for Anarlog import">📋 VTT</button>
                 <button id="btn-inspect-dl-vtt" class="hud-btn" title="Download WebVTT file for Anarlog">📥 VTT</button>
                 <button id="btn-inspect-copy" class="hud-btn" title="Copy Markdown transcript">📋 MD</button>
@@ -767,10 +932,9 @@
         this._isDrawerOpen = !this._isDrawerOpen;
         drawer.classList.toggle('hidden', !this._isDrawerOpen);
         if (this._isDrawerOpen) {
+          this.refreshHistory();
           if (this._activeTab === 'live') {
             this.syncDrawerEntries();
-          } else {
-            this.refreshHistory();
           }
         }
       };
@@ -854,6 +1018,7 @@
         this._inspectedSession = null;
         this.shadowRoot.getElementById('inspect-container').style.display = 'none';
         this.shadowRoot.getElementById('history-view-container').style.display = 'flex';
+        this.refreshHistory();
       });
 
       this.shadowRoot.getElementById('btn-inspect-copy-vtt')?.addEventListener('click', () => {
@@ -906,14 +1071,11 @@
         this.syncDrawerEntries();
       } else {
         liveContainer.style.display = 'none';
-        if (this._inspectedSession) {
-          inspectContainer.style.display = 'flex';
-          historyContainer.style.display = 'none';
-        } else {
-          historyContainer.style.display = 'flex';
-          inspectContainer.style.display = 'none';
-          this.refreshHistory();
-        }
+        // Clicking History tab always returns to the session list view
+        this._inspectedSession = null;
+        inspectContainer.style.display = 'none';
+        historyContainer.style.display = 'flex';
+        this.refreshHistory();
       }
     }
 
@@ -956,26 +1118,30 @@
         const card = document.createElement('div');
         card.className = 'history-card';
         const isChecked = this._selectedSessionIds.has(s.id);
+        const displayName = s.title && s.title !== 'Google Meet' ? s.title : (s.meetingCode || s.id);
+        const codeSubtitle = s.meetingCode && s.title && s.title !== s.meetingCode ? `<span style="color: #9aa0a6; font-size: 11px;">(${escapeHTML(s.meetingCode)})</span>` : '';
 
         const cardHTML = `
           <div class="history-header">
-            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; min-width: 0;">
               <input type="checkbox" class="session-chk" data-id="${s.id}" ${isChecked ? 'checked' : ''} />
-              <span style="color: #8ab4f8;">${escapeHTML(s.meetingCode || s.id)}</span>
+              <span class="session-title-text" style="color: #8ab4f8; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHTML(displayName)}</span>
+              ${codeSubtitle}
             </label>
-            <span class="badge">${s.utteranceCount || 0} lines</span>
+            <span class="badge" style="margin-left: 8px; flex-shrink: 0;">${s.utteranceCount || 0} lines</span>
           </div>
           <div class="history-meta">
             <span>📅 ${formatDateTime(s.startTime)}</span>
             <span>⏱️ Active: ${formatDateTime(s.lastUpdated)}</span>
           </div>
+          ${s.preview ? `<div class="history-preview" title="Click to view full transcript">${escapeHTML(s.preview)}</div>` : ''}
           <div class="history-actions">
             <button class="hud-btn btn-inspect" data-id="${s.id}">👁️ View</button>
             <button class="hud-btn primary btn-copy-vtt" data-id="${s.id}" title="Copy WebVTT for Anarlog import">📋 VTT</button>
             <button class="hud-btn btn-download-vtt" data-id="${s.id}" title="Download WebVTT file for Anarlog">📥 VTT</button>
             <button class="hud-btn btn-copy" data-id="${s.id}" title="Copy Markdown transcript">📋 MD</button>
             <button class="hud-btn btn-download-md" data-id="${s.id}" title="Download Markdown file">📥 MD</button>
-            <button class="hud-btn btn-download-json" data-id="${s.id}" title="Download JSON file">JSON</button>
+            <button class="hud-btn btn-download-json" data-id="${s.id}" title="Download JSON file">📥 JSON</button>
             <button class="hud-btn danger btn-discard" data-id="${s.id}">🗑️ Discard</button>
           </div>
         `;
@@ -992,11 +1158,21 @@
         });
 
         // Inspect session
-        card.querySelector('.btn-inspect')?.addEventListener('click', async () => {
+        const inspectHandler = async () => {
           const fullSession = await MeetDB.getSession(s.id);
           if (fullSession) {
             this.inspectSession(fullSession);
           }
+        };
+
+        card.querySelector('.btn-inspect')?.addEventListener('click', inspectHandler);
+        card.querySelector('.session-title-text')?.addEventListener('click', (e) => {
+          e.preventDefault();
+          inspectHandler();
+        });
+        card.querySelector('.history-preview')?.addEventListener('click', (e) => {
+          e.preventDefault();
+          inspectHandler();
         });
 
         // Copy VTT
@@ -1071,7 +1247,10 @@
       historyContainer.style.display = 'none';
       inspectContainer.style.display = 'flex';
 
-      inspectTitle.textContent = `${session.meetingCode || 'Meet'} (${(session.utterances || []).length} lines)`;
+      const displayName = session.title && session.title !== 'Google Meet' ? session.title : (session.meetingCode || 'Meet');
+      const lineCount = (session.utterances || []).length;
+      inspectTitle.textContent = `${displayName} (${lineCount} lines)`;
+      inspectTitle.title = `${displayName} (${session.meetingCode || ''})`;
       inspectBody.innerHTML = '';
 
       const utterances = session.utterances || [];
@@ -1193,6 +1372,7 @@
 
   async function persistSessionNow() {
     if (!state.sessionId) return;
+    if (!state.transcript || state.transcript.length === 0) return;
     state.lastUpdated = Date.now();
     const sessionData = {
       id: state.sessionId,
@@ -1209,6 +1389,9 @@
   async function initSession() {
     state.meetingCode = window.location.pathname.replace(/^\/+/, '').split('?')[0] || 'meet-call';
     state.meetingTitle = document.title || 'Google Meet';
+
+    // Migrate any legacy localStorage or sessionStorage records first
+    await MeetDB.migrateLegacyStorage();
 
     // 1. Check if active session ID is stored in sessionStorage for this browser tab
     let activeSessionId = sessionStorage.getItem('gmeet_active_session_id');
@@ -1256,7 +1439,9 @@
     }
 
     sessionStorage.setItem('gmeet_active_session_id', state.sessionId);
-    await persistSessionNow();
+    if (state.transcript.length > 0) {
+      await persistSessionNow();
+    }
   }
 
   // --- Caption Enforcer (Accessibility-Based Selectors) ---
@@ -1641,10 +1826,26 @@
   }
 
   // --- Flush on Page Hide / Unload ---
+  function flushSessionSync() {
+    if (!state.sessionId || !state.transcript || state.transcript.length === 0) return;
+    const sessionData = {
+      id: state.sessionId,
+      meetingCode: state.meetingCode,
+      title: document.title || state.meetingTitle,
+      startTime: state.sessionStartTime,
+      lastUpdated: Date.now(),
+      utteranceCount: state.transcript.length,
+      utterances: state.transcript
+    };
+    MeetDB._saveFallback(sessionData);
+  }
+
   window.addEventListener('pagehide', () => {
+    flushSessionSync();
     persistSessionNow();
   });
   window.addEventListener('beforeunload', () => {
+    flushSessionSync();
     persistSessionNow();
   });
 
