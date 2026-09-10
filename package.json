@@ -1,0 +1,26 @@
+{
+  "name": "meet-transcript",
+  "version": "1.6.1",
+  "description": "A lightweight, zero-dependency userscript that automatically enforces closed captions on Google Meet calls and records a speaker-attributed, real-time transcript.",
+  "main": "meet-transcript.user.js",
+  "scripts": {
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "check": "node --check meet-transcript.user.js && oxlint"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chen-ye/meet-cc-transcript.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/chen-ye/meet-cc-transcript/issues"
+  },
+  "homepage": "https://github.com/chen-ye/meet-cc-transcript#readme",
+  "devDependencies": {
+    "oxlint": "^1.82.0"
+  }
+}
