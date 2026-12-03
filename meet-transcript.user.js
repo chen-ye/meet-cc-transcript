@@ -1,43 +1,66 @@
 // ==UserScript==
 // @name         Google Meet Auto-Captions & Transcript Recorder
 // @namespace    https://github.com/cye/meet-transcript
-// @version      1.6.1
-// @description  Encapsulated Web Component with IndexedDB session persistence, history browser, batch pruning, and split-resilient caption streaming.
+// @version      1.7.0
+// @description  Encapsulated Web Component with IndexedDB session persistence, history browser, batch pruning, split-resilient caption streaming, and local Obsidian meet-sink sync.
 // @author       cye
 // @match        https://meet.google.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      127.0.0.1
+// @connect      localhost
 // @run-at       document-idle
 // ==/UserScript==
+
+/* global GM_xmlhttpRequest, unsafeWindow, GM */
 
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.6.1';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.7.0';
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
+  const SINK_CONFIG_STORAGE_KEY = 'meet_sink_config_v1';
+  const SINK_DEFAULT_URL = 'http://127.0.0.1:27182';
+  const SINK_REQUEST_TIMEOUT_MS = 4000;
+  const SINK_LIVE_DEBOUNCE_MS = 2000;
+  const SINK_HEARTBEAT_INTERVAL_MS = 30000;
 
-  // --- Trusted Types Helper (Google Meet CSP Compliance) ---
+  // --- Trusted Types Helper (Google Meet CSP & Userscript Sandbox Compliance) ---
   const ttPolicy = (function () {
-    if (typeof window === 'undefined' || !window.trustedTypes) return null;
-    if (window.__meet_transcript_tt_policy) return window.__meet_transcript_tt_policy;
-    try {
-      const p = window.trustedTypes.createPolicy('meet-transcript-policy-v' + Math.random().toString(36).slice(2), {
-        createHTML: (s) => s
-      });
-      window.__meet_transcript_tt_policy = p;
-      return p;
-    } catch {
+    const win = typeof window !== 'undefined' ? window : null;
+    const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : win;
+
+    function createFromTT(tt, host) {
+      if (!tt) return null;
+      if (host && host.__meet_transcript_tt_policy) {
+        return host.__meet_transcript_tt_policy;
+      }
       try {
-        if (window.trustedTypes.defaultPolicy) {
-          return window.trustedTypes.defaultPolicy;
-        }
-        return window.trustedTypes.createPolicy('default', {
+        const p = tt.createPolicy('meet-transcript-policy-v' + Math.random().toString(36).slice(2), {
           createHTML: (s) => s
         });
+        if (host) {
+          try { host.__meet_transcript_tt_policy = p; } catch {}
+        }
+        return p;
       } catch {
-        return null;
+        try {
+          if (tt.defaultPolicy) {
+            return tt.defaultPolicy;
+          }
+          return tt.createPolicy('default', {
+            createHTML: (s) => s
+          });
+        } catch {
+          return null;
+        }
       }
     }
+
+    const pageTT = pageWin && pageWin.trustedTypes;
+    const winTT = win && win.trustedTypes;
+    return createFromTT(pageTT, pageWin) || (winTT && winTT !== pageTT ? createFromTT(winTT, win) : null);
   })();
 
   function safeSetHTML(element, htmlString) {
@@ -99,10 +122,66 @@
     }
   }
 
-  // --- Title & Filename Utilities ---
+  // --- Title, Meeting Code & Call-State Utilities ---
+  const STATIC_MEET_UI_TITLES = new Set([
+    'ready to join?',
+    'ready to join',
+    'asking to be let in',
+    'asking to be let in...',
+    'asking to join',
+    'asking to join...',
+    "what's your name?",
+    "what's your name",
+    'video calls and meetings for everyone',
+    'google meet',
+    'meet',
+    'you left the meeting',
+    "you've left the call",
+    'you have left the call',
+    'return to home screen',
+    'camera is off',
+    'camera is starting',
+    'no one else is here',
+    'waiting for host',
+    'waiting for the host'
+  ]);
+
+  const INVALID_MEETING_CODES = new Set([
+    'landing',
+    'new',
+    'meet-call',
+    'about',
+    'calling',
+    'home',
+    'index',
+    'index.html',
+    'error',
+    'notfound',
+    'lookup',
+    'help',
+    'support',
+    'privacy',
+    'terms',
+    'u'
+  ]);
+
+  function isStaticMeetUiTitle(title) {
+    if (!title) return false;
+    const normalized = String(title)
+      .replace(/\u2026/g, '...')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!normalized) return false;
+    if (STATIC_MEET_UI_TITLES.has(normalized)) return true;
+    const withoutEllipsis = normalized.replace(/\.{3,}$/, '').trim();
+    return STATIC_MEET_UI_TITLES.has(withoutEllipsis);
+  }
+
   function cleanMeetingTitle(rawTitle, meetingCode) {
     if (!rawTitle) return '';
-    let clean = String(rawTitle).trim();
+    let clean = String(rawTitle).replace(/\s+/g, ' ').trim();
     // Strip common Google Meet prefixes & suffixes:
     // "Meet - Design Retrospective" -> "Design Retrospective"
     // "Google Meet - Design Retrospective" -> "Design Retrospective"
@@ -120,35 +199,118 @@
     return clean;
   }
 
-  function getMeetingCode() {
-    return (typeof window !== 'undefined' && window.location && window.location.pathname)
-      ? window.location.pathname.replace(/^\/+/, '').split('?')[0]
-      : '';
+  function isValidMeetingCode(code) {
+    if (typeof code !== 'string') return false;
+    const trimmed = code.trim();
+    if (!trimmed) return false;
+    if (trimmed.includes('/') || trimmed.includes('\\')) return false;
+    const lower = trimmed.toLowerCase();
+    if (INVALID_MEETING_CODES.has(lower)) return false;
+    if (/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(lower)) return true;
+    return /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/i.test(trimmed);
   }
 
-  function resolveMeetingTitle(meetingCode) {
-    const code = meetingCode || getMeetingCode();
+  function getMeetingCode(pathname) {
+    const rawPath = typeof pathname === 'string'
+      ? pathname
+      : ((typeof window !== 'undefined' && window.location && window.location.pathname) ? window.location.pathname : '');
+    return rawPath.replace(/^\/+/, '').replace(/\/+$/, '').split('?')[0];
+  }
 
-    // 1. Google Meet DOM event title element in top-left bar
-    const domEl = document.querySelector('[jsname="NeC6gb"]') || document.querySelector('.u6vdEc');
-    if (domEl) {
-      const domText = cleanMeetingTitle(domEl.textContent, code);
-      if (domText) return domText;
+  function queryAllElements(rootDoc, selector) {
+    if (!rootDoc) return [];
+    if (typeof rootDoc.querySelectorAll === 'function') {
+      return Array.from(rootDoc.querySelectorAll(selector) || []);
+    }
+    if (typeof rootDoc.querySelector === 'function') {
+      const single = rootDoc.querySelector(selector);
+      return single ? [single] : [];
+    }
+    return [];
+  }
+
+  function resolveMeetingTitle(meetingCode, rootDoc = (typeof document !== 'undefined' ? document : null)) {
+    const code = meetingCode || getMeetingCode();
+    if (!rootDoc) return '';
+
+    // 1. Explicit [data-meeting-title] attribute first, then element text
+    const dataTitleEls = queryAllElements(rootDoc, '[data-meeting-title]');
+    for (const el of dataTitleEls) {
+      const attrVal = typeof el.getAttribute === 'function' ? el.getAttribute('data-meeting-title') : '';
+      const fromAttr = cleanMeetingTitle(attrVal, code);
+      if (fromAttr && !isStaticMeetUiTitle(fromAttr)) return fromAttr;
+      const fromText = cleanMeetingTitle(el.textContent, code);
+      if (fromText && !isStaticMeetUiTitle(fromText)) return fromText;
     }
 
-    // 2. Parse document.title
-    if (document.title) {
-      const docText = cleanMeetingTitle(document.title, code);
-      if (docText) return docText;
+    // 2. In-call title elements (.u6vdEc, [jsname="NeC6gb"])
+    for (const sel of ['.u6vdEc', '[jsname="NeC6gb"]']) {
+      const els = queryAllElements(rootDoc, sel);
+      for (const el of els) {
+        const domText = cleanMeetingTitle(el.textContent, code);
+        if (domText && !isStaticMeetUiTitle(domText)) return domText;
+      }
+    }
+
+    // 3. Pre-join greenroom heading ([jsname="r4nke"], [role="heading"][aria-level="1"], h1)
+    for (const sel of ['[jsname="r4nke"]', '[role="heading"][aria-level="1"]', 'h1']) {
+      const els = queryAllElements(rootDoc, sel);
+      for (const el of els) {
+        const headingText = cleanMeetingTitle(el.textContent, code);
+        if (headingText && !isStaticMeetUiTitle(headingText)) return headingText;
+      }
+    }
+
+    // 4. document.title fallback
+    if (rootDoc.title) {
+      const docText = cleanMeetingTitle(rootDoc.title, code);
+      if (docText && !isStaticMeetUiTitle(docText)) return docText;
     }
 
     return '';
   }
 
+  function getBestSessionTitle(meetingCode, candidateTitle) {
+    const resolved = resolveMeetingTitle(meetingCode);
+    if (resolved) return resolved;
+    const cleanedCandidate = cleanMeetingTitle(candidateTitle, meetingCode);
+    if (cleanedCandidate && !isStaticMeetUiTitle(cleanedCandidate)) return cleanedCandidate;
+    return isValidMeetingCode(meetingCode) ? meetingCode : 'Google Meet';
+  }
+
+  function isPostCallScreen(rootDoc = (typeof document !== 'undefined' ? document : null)) {
+    if (!rootDoc) return false;
+    const buttons = queryAllElements(rootDoc, 'button, [role="button"]');
+    for (const btn of buttons) {
+      const attrLabel = typeof btn.getAttribute === 'function' ? btn.getAttribute('aria-label') : '';
+      const label = (attrLabel || btn.textContent || '').trim().toLowerCase();
+      if (label === 'rejoin' || label === 'return to home screen') {
+        return true;
+      }
+    }
+    const headings = queryAllElements(rootDoc, 'h1, [role="heading"]');
+    for (const h of headings) {
+      const text = (h.textContent || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+      if (text === 'you left the meeting' || text === "you've left the call" || text === 'you have left the call') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isCurrentlyInCall(rootDoc = (typeof document !== 'undefined' ? document : null)) {
+    if (!rootDoc || typeof rootDoc.querySelector !== 'function') return false;
+    if (isPostCallScreen(rootDoc)) return false;
+    return !!rootDoc.querySelector(
+      '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]'
+    );
+  }
+
   function getExportFilename(session, ext) {
     const code = session?.meetingCode || 'meet-call';
     const rawTitle = session?.title || '';
-    const cleanTitle = cleanMeetingTitle(rawTitle, code);
+    const cleaned = cleanMeetingTitle(rawTitle, code);
+    const cleanTitle = (cleaned && !isStaticMeetUiTitle(cleaned)) ? cleaned : '';
     const dateStr = session?.startTime ? getDateString(new Date(session.startTime)) : getDateString();
 
     if (cleanTitle) {
@@ -175,7 +337,7 @@
     async getDB() {
       if (this._dbPromise) return this._dbPromise;
       this._dbPromise = new Promise((resolve, reject) => {
-        if (!window.indexedDB) {
+        if (typeof window === 'undefined' || !window.indexedDB) {
           return reject(new Error('IndexedDB not supported'));
         }
         const req = indexedDB.open(this.DB_NAME, this.DB_VERSION);
@@ -230,7 +392,10 @@
           req.onsuccess = () => {
             const session = req.result;
             if (session) {
-              session.title = title;
+              if (session.title !== title) {
+                session.title = title;
+                session.lastUpdated = Math.max(session.lastUpdated || 0, Date.now());
+              }
               const putReq = store.put(session);
               putReq.onsuccess = () => resolve(session);
               putReq.onerror = () => reject(putReq.error);
@@ -246,6 +411,38 @@
         console.warn('[MeetTranscript] updateSessionTitle error:', err);
       }
       this._updateTitleFallback(id, title);
+    },
+
+    async markSessionSynced(id, syncedUpdatedAt, noteRelPath = '') {
+      if (!id) return;
+      try {
+        const db = await this.getDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(this.STORE_NAME, 'readwrite');
+          const store = tx.objectStore(this.STORE_NAME);
+          const req = store.get(id);
+          req.onsuccess = () => {
+            const session = req.result;
+            if (session) {
+              session.syncedUpdatedAt = Math.max(session.syncedUpdatedAt || 0, syncedUpdatedAt || 0);
+              if (noteRelPath) {
+                session.noteRelPath = noteRelPath;
+              }
+              const putReq = store.put(session);
+              putReq.onsuccess = () => resolve(session);
+              putReq.onerror = () => reject(putReq.error);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => reject(req.error);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+        });
+      } catch (err) {
+        console.warn('[MeetTranscript] markSessionSynced error:', err);
+      }
+      this._markSyncedFallback(id, syncedUpdatedAt, noteRelPath);
     },
 
     async getSession(id) {
@@ -288,7 +485,7 @@
       }
     },
 
-    async listSessions() {
+    async _getAllRawSessions() {
       let sessions = [];
       try {
         const db = await this.getDB();
@@ -323,6 +520,15 @@
       });
 
       validSessions.sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0));
+      return validSessions;
+    },
+
+    async listFullSessions() {
+      return await this._getAllRawSessions();
+    },
+
+    async listSessions() {
+      const validSessions = await this._getAllRawSessions();
 
       return validSessions.map(s => {
         const utterances = s.utterances || [];
@@ -340,6 +546,8 @@
           title: s.title,
           startTime: s.startTime,
           lastUpdated: s.lastUpdated,
+          syncedUpdatedAt: s.syncedUpdatedAt || 0,
+          noteRelPath: s.noteRelPath || '',
           utteranceCount: utterances.length || (s.utteranceCount || 0),
           preview
         };
@@ -484,6 +692,8 @@
               title: s.title,
               startTime: s.startTime,
               lastUpdated: s.lastUpdated,
+              syncedUpdatedAt: s.syncedUpdatedAt || 0,
+              noteRelPath: s.noteRelPath || '',
               utteranceCount: s.utterances ? s.utterances.length : (s.utteranceCount || 0),
               utterances: s.utterances || []
             });
@@ -506,7 +716,24 @@
         const raw = localStorage.getItem(key);
         if (raw) {
           const session = JSON.parse(raw);
-          session.title = title;
+          if (session.title !== title) {
+            session.title = title;
+            session.lastUpdated = Math.max(session.lastUpdated || 0, Date.now());
+          }
+          localStorage.setItem(key, JSON.stringify(session));
+        }
+      } catch {}
+    },
+    _markSyncedFallback(id, syncedUpdatedAt, noteRelPath = '') {
+      try {
+        const key = `meet_session_${id}`;
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const session = JSON.parse(raw);
+          session.syncedUpdatedAt = Math.max(session.syncedUpdatedAt || 0, syncedUpdatedAt || 0);
+          if (noteRelPath) {
+            session.noteRelPath = noteRelPath;
+          }
           localStorage.setItem(key, JSON.stringify(session));
         }
       } catch {}
@@ -514,55 +741,123 @@
   };
 
   // ==========================================
-  // Web Component: <meet-transcript-panel-v5>
+  // Sink Configuration Helpers
   // ==========================================
-  class MeetTranscriptPanel extends HTMLElement {
-    constructor() {
-      super();
-      this.attachShadow({ mode: 'open' });
-      this._transcript = [];
-      this._renderedCards = new Map();
-      this._captionsActive = false;
-      this._isDrawerOpen = false;
-      this._activeTab = 'live'; // 'live' | 'history'
-      this._historySessions = [];
-      this._selectedSessionIds = new Set();
-      this._inspectedSession = null;
-      this._searchFilter = '';
+  function loadSinkConfig() {
+    const defaults = {
+      enabled: true,
+      url: SINK_DEFAULT_URL,
+      authToken: ''
+    };
+    try {
+      if (typeof localStorage === 'undefined') return defaults;
+      const raw = localStorage.getItem(SINK_CONFIG_STORAGE_KEY);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      const rawUrl = typeof parsed?.url === 'string' ? parsed.url.trim().replace(/\/+$/, '') : '';
+      return {
+        enabled: parsed?.enabled !== false,
+        url: rawUrl || SINK_DEFAULT_URL,
+        authToken: typeof parsed?.authToken === 'string' ? parsed.authToken.trim() : ''
+      };
+    } catch {
+      return defaults;
     }
+  }
 
-    connectedCallback() {
-      this.render();
-      this.attachListeners();
-      this.refreshHistory();
-    }
-
-    setCaptionsActive(active) {
-      this._captionsActive = active;
-      const dot = this.shadowRoot.getElementById('status-dot');
-      if (dot) {
-        dot.classList.toggle('off', !active);
-        dot.setAttribute('title', active ? 'Captions are ON' : 'Captions are OFF');
+  function saveSinkConfig(nextConfig) {
+    const rawUrl = typeof nextConfig?.url === 'string' ? nextConfig.url.trim().replace(/\/+$/, '') : '';
+    const sanitized = {
+      enabled: nextConfig?.enabled !== false,
+      url: rawUrl || SINK_DEFAULT_URL,
+      authToken: typeof nextConfig?.authToken === 'string' ? nextConfig.authToken.trim() : ''
+    };
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SINK_CONFIG_STORAGE_KEY, JSON.stringify(sanitized));
       }
-    }
+    } catch {}
+    return sanitized;
+  }
+
+  // ==========================================
+  // Panel Controller & Web Component (<meet-transcript-panel-v5>)
+  // Works both as a registered Custom Element and via direct Shadow DOM attachment
+  // (e.g. Violentmonkey isolated content world where window.customElements is null).
+  // ==========================================
+  const PanelControllerPrototype = {
+    setCaptionsActive(active) {
+      this._captionsActive = Boolean(active);
+      const dot = this.shadowRoot?.getElementById('status-dot');
+      if (dot) {
+        dot.classList.toggle('off', !this._captionsActive);
+        dot.setAttribute('title', this._captionsActive ? 'Captions are ON' : 'Captions are OFF');
+      }
+    },
+
+    setSinkState(nextState = {}) {
+      this._sinkState = { ...this._sinkState, ...nextState };
+      const dot = this.shadowRoot?.getElementById('sink-status-dot');
+      const noteBtn = this.shadowRoot?.getElementById('btn-open-note');
+      const statusText = this.shadowRoot?.getElementById('sink-status-text');
+      const notePathEl = this.shadowRoot?.getElementById('sink-note-path');
+
+      const enabled = this._sinkState.enabled !== false;
+      const reachable = this._sinkState.reachable;
+      let dotClass = 'unknown';
+      let label = 'Idle';
+      if (!enabled && reachable !== true) {
+        dotClass = 'disabled';
+        label = 'Disabled';
+      } else if (reachable === true) {
+        dotClass = 'online';
+        label = this._sinkState.syncing ? 'Syncing…' : 'Connected';
+      } else if (reachable === false) {
+        dotClass = 'offline';
+        label = 'Offline';
+      } else if (this._sinkState.syncing) {
+        dotClass = 'unknown';
+        label = 'Syncing…';
+      }
+
+      if (dot) {
+        dot.className = `sink-dot ${dotClass}`;
+      }
+      if (noteBtn) {
+        const statusDetail = reachable === true
+          ? 'Open meeting note in Obsidian (meet-sink connected)'
+          : (reachable === false
+            ? 'Open meeting note in Obsidian (meet-sink offline)'
+            : 'Open meeting note in Obsidian via meet-sink');
+        noteBtn.setAttribute('title', statusDetail);
+      }
+      if (statusText) {
+        statusText.textContent = label;
+        statusText.className = `sink-status-text ${dotClass}`;
+      }
+      if (notePathEl) {
+        notePathEl.textContent = this._sinkState.noteRelPath ? this._sinkState.noteRelPath : '';
+        notePathEl.title = this._sinkState.noteRelPath || '';
+      }
+    },
 
     updateTranscript(entries) {
-      this._transcript = entries;
-      const countEl = this.shadowRoot.getElementById('entry-count');
+      this._transcript = Array.isArray(entries) ? entries : [];
+      const countEl = this.shadowRoot?.getElementById('entry-count');
       if (countEl) {
-        countEl.textContent = `${entries.length} line${entries.length === 1 ? '' : 's'}`;
+        countEl.textContent = `${this._transcript.length} line${this._transcript.length === 1 ? '' : 's'}`;
       }
-      const liveBadge = this.shadowRoot.getElementById('live-tab-badge');
+      const liveBadge = this.shadowRoot?.getElementById('live-tab-badge');
       if (liveBadge) {
-        liveBadge.textContent = entries.length;
+        liveBadge.textContent = this._transcript.length;
       }
       if (this._isDrawerOpen && this._activeTab === 'live') {
         this.syncDrawerEntries();
       }
-    }
+    },
 
     showToast(message) {
-      const container = this.shadowRoot.getElementById('toast-container');
+      const container = this.shadowRoot?.getElementById('toast-container');
       if (!container) return;
 
       const toast = document.createElement('div');
@@ -575,7 +870,27 @@
         toast.style.transform = 'translateY(8px)';
         setTimeout(() => toast.remove(), 350);
       }, 2500);
-    }
+    },
+
+    mount() {
+      this.render();
+      this.attachListeners();
+      this.setCaptionsActive(this._captionsActive);
+      this.setSinkState(this._sinkState);
+      this.syncSinkConfigInputs();
+      this.refreshHistory();
+      this.__meetTranscriptMounted = true;
+    },
+
+    syncSinkConfigInputs() {
+      const cfg = loadSinkConfig();
+      const chkEnabled = this.shadowRoot?.getElementById('chk-sink-enabled');
+      const inputUrl = this.shadowRoot?.getElementById('input-sink-url');
+      const inputToken = this.shadowRoot?.getElementById('input-sink-token');
+      if (chkEnabled) chkEnabled.checked = cfg.enabled;
+      if (inputUrl) inputUrl.value = cfg.url;
+      if (inputToken) inputToken.value = cfg.authToken;
+    },
 
     render() {
       const css = `
@@ -624,6 +939,30 @@
           box-shadow: 0 0 8px rgba(234, 67, 53, 0.8);
         }
 
+        .sink-dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          background-color: #9aa0a6;
+          display: inline-block;
+          flex-shrink: 0;
+          transition: background-color 0.25s, box-shadow 0.25s;
+        }
+
+        .sink-dot.online {
+          background-color: #34a853;
+          box-shadow: 0 0 6px rgba(52, 168, 83, 0.8);
+        }
+
+        .sink-dot.offline {
+          background-color: #ea4335;
+          box-shadow: 0 0 6px rgba(234, 67, 53, 0.7);
+        }
+
+        .sink-dot.disabled {
+          background-color: #5f6368;
+        }
+
         .entry-count {
           font-weight: 500;
           color: #e8eaed;
@@ -641,7 +980,7 @@
           cursor: pointer;
           display: inline-flex;
           align-items: center;
-          gap: 4px;
+          gap: 5px;
           transition: all 0.15s ease;
           outline: none;
           white-space: nowrap;
@@ -660,6 +999,12 @@
 
         .hud-btn.primary:hover {
           background: #1557b0;
+        }
+
+        .hud-btn.active {
+          background: rgba(138, 180, 248, 0.2);
+          border-color: rgba(138, 180, 248, 0.5);
+          color: #8ab4f8;
         }
 
         .hud-btn.danger {
@@ -751,7 +1096,7 @@
         .drawer-header-actions {
           display: flex;
           align-items: center;
-          gap: 8px;
+          gap: 6px;
         }
 
         .version-badge {
@@ -769,6 +1114,89 @@
         .hud-version-badge {
           font-size: 10px;
           padding: 1px 6px;
+        }
+
+        /* Collapsible Sink Settings Strip */
+        .sink-settings {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px 14px;
+          background: rgba(138, 180, 248, 0.06);
+          border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+          font-size: 11px;
+        }
+
+        .sink-settings.hidden {
+          display: none;
+        }
+
+        .sink-settings-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+
+        .sink-checkbox-label {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          cursor: pointer;
+          color: #e8eaed;
+          font-weight: 500;
+        }
+
+        .sink-status-text {
+          font-size: 11px;
+          font-weight: 600;
+          color: #9aa0a6;
+        }
+
+        .sink-status-text.online {
+          color: #81c995;
+        }
+
+        .sink-status-text.offline {
+          color: #f28b82;
+        }
+
+        .sink-settings-fields {
+          display: flex;
+          gap: 6px;
+        }
+
+        .sink-input {
+          flex: 1;
+          min-width: 0;
+          box-sizing: border-box;
+          background: rgba(255, 255, 255, 0.08);
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          border-radius: 8px;
+          padding: 5px 8px;
+          color: #f1f3f4;
+          font-size: 11px;
+          outline: none;
+        }
+
+        .sink-input:focus {
+          border-color: #8ab4f8;
+        }
+
+        .sink-settings-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+
+        .sink-note-path {
+          margin-left: auto;
+          color: #9aa0a6;
+          font-size: 10px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          max-width: 190px;
         }
 
         .drawer-body {
@@ -984,9 +1412,10 @@
         <style>${css}</style>
         <div class="hud-pill">
           <div id="status-dot" class="status-dot ${this._captionsActive ? '' : 'off'}" title="${this._captionsActive ? 'Captions ON' : 'Captions OFF'}"></div>
-          <span id="entry-count" class="entry-count">${this._transcript.length} lines</span>
+          <span id="entry-count" class="entry-count">${this._transcript.length} line${this._transcript.length === 1 ? '' : 's'}</span>
           <span class="version-badge hud-version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
           <button id="btn-toggle-drawer" class="hud-btn" title="Open live transcript viewer">👁️ View</button>
+          <button id="btn-open-note" class="hud-btn" title="Open meeting note in Obsidian via meet-sink"><span id="sink-status-dot" class="sink-dot unknown"></span>📝 Note</button>
           <button id="btn-copy-vtt" class="hud-btn primary" title="Copy WebVTT transcript for Anarlog import">📋 VTT</button>
           <button id="btn-download-vtt" class="hud-btn" title="Download WebVTT file for Anarlog import">📥 VTT</button>
           <button id="btn-copy-md" class="hud-btn" title="Copy Markdown formatted transcript">📋 MD</button>
@@ -1005,8 +1434,28 @@
               </button>
             </div>
             <div class="drawer-header-actions">
+              <button id="btn-toggle-sink-settings" class="hud-btn ${this._sinkSettingsOpen ? 'active' : ''}" style="padding: 3px 8px; font-size: 11px;" title="Configure local Obsidian meet-sink">⚙️ Sink</button>
               <span class="version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
               <button id="btn-close-drawer" class="hud-btn" title="Close drawer">✕ Close</button>
+            </div>
+          </div>
+
+          <div id="sink-settings-panel" class="sink-settings ${this._sinkSettingsOpen ? '' : 'hidden'}">
+            <div class="sink-settings-row">
+              <label class="sink-checkbox-label">
+                <input type="checkbox" id="chk-sink-enabled" />
+                <span>Auto-sync to Obsidian</span>
+              </label>
+              <span id="sink-status-text" class="sink-status-text">Idle</span>
+            </div>
+            <div class="sink-settings-fields">
+              <input type="text" id="input-sink-url" class="sink-input" placeholder="http://127.0.0.1:27182" aria-label="Sink URL" />
+              <input type="password" id="input-sink-token" class="sink-input" placeholder="Auth token (optional)" aria-label="Auth Token" />
+            </div>
+            <div class="sink-settings-actions">
+              <button id="btn-sink-save" class="hud-btn primary" style="font-size: 11px; padding: 3px 9px;">Save</button>
+              <button id="btn-sink-sync-history" class="hud-btn" style="font-size: 11px; padding: 3px 9px;">🔄 Sync History</button>
+              <span id="sink-note-path" class="sink-note-path"></span>
             </div>
           </div>
 
@@ -1060,7 +1509,7 @@
       `;
 
       safeSetHTML(this.shadowRoot, html);
-    }
+    },
 
     attachListeners() {
       const btnToggle = this.shadowRoot.getElementById('btn-toggle-drawer');
@@ -1071,6 +1520,7 @@
         this._isDrawerOpen = !this._isDrawerOpen;
         drawer.classList.toggle('hidden', !this._isDrawerOpen);
         if (this._isDrawerOpen) {
+          this.syncSinkConfigInputs();
           this.refreshHistory();
           if (this._activeTab === 'live') {
             this.syncDrawerEntries();
@@ -1082,6 +1532,43 @@
       btnClose?.addEventListener('click', () => {
         this._isDrawerOpen = false;
         drawer.classList.add('hidden');
+      });
+
+      // Open Obsidian note button
+      this.shadowRoot.getElementById('btn-open-note')?.addEventListener('click', () => {
+        this.dispatchEvent(new CustomEvent('sink-open-note'));
+      });
+
+      // Sink settings toggle & controls
+      const btnToggleSink = this.shadowRoot.getElementById('btn-toggle-sink-settings');
+      const sinkPanel = this.shadowRoot.getElementById('sink-settings-panel');
+      btnToggleSink?.addEventListener('click', () => {
+        this._sinkSettingsOpen = !this._sinkSettingsOpen;
+        sinkPanel?.classList.toggle('hidden', !this._sinkSettingsOpen);
+        btnToggleSink.classList.toggle('active', this._sinkSettingsOpen);
+        if (this._sinkSettingsOpen) {
+          this.syncSinkConfigInputs();
+        }
+      });
+
+      const emitSinkConfig = (announce = true) => {
+        const enabled = Boolean(this.shadowRoot.getElementById('chk-sink-enabled')?.checked);
+        const url = this.shadowRoot.getElementById('input-sink-url')?.value || SINK_DEFAULT_URL;
+        const authToken = this.shadowRoot.getElementById('input-sink-token')?.value || '';
+        const saved = saveSinkConfig({ enabled, url, authToken });
+        this.syncSinkConfigInputs();
+        this.dispatchEvent(new CustomEvent('sink-config-changed', { detail: { config: saved, announce } }));
+      };
+
+      this.shadowRoot.getElementById('chk-sink-enabled')?.addEventListener('change', () => {
+        emitSinkConfig(true);
+      });
+      this.shadowRoot.getElementById('btn-sink-save')?.addEventListener('click', () => {
+        emitSinkConfig(true);
+      });
+      this.shadowRoot.getElementById('btn-sink-sync-history')?.addEventListener('click', () => {
+        emitSinkConfig(false);
+        this.dispatchEvent(new CustomEvent('sink-sync-history'));
       });
 
       // Tabs
@@ -1192,7 +1679,7 @@
         downloadFile(getExportFilename(this._inspectedSession, 'json'), json, 'application/json');
         this.showToast('Past JSON downloaded.');
       });
-    }
+    },
 
     switchTab(tab) {
       this._activeTab = tab;
@@ -1216,18 +1703,18 @@
         historyContainer.style.display = 'flex';
         this.refreshHistory();
       }
-    }
+    },
 
     async refreshHistory() {
       try {
         const sessions = await MeetDB.listSessions();
         this._historySessions = sessions;
-        const badge = this.shadowRoot.getElementById('history-tab-badge');
+        const badge = this.shadowRoot?.getElementById('history-tab-badge');
         if (badge) badge.textContent = sessions.length;
         this.renderHistoryList();
       } catch (err) {
         console.error('[MeetTranscript] Failed to load history:', err);
-        const body = this.shadowRoot.getElementById('history-body');
+        const body = this.shadowRoot?.getElementById('history-body');
         if (body) {
           body.replaceChildren();
           const errEl = document.createElement('div');
@@ -1237,10 +1724,10 @@
           body.appendChild(errEl);
         }
       }
-    }
+    },
 
     renderHistoryList() {
-      const body = this.shadowRoot.getElementById('history-body');
+      const body = this.shadowRoot?.getElementById('history-body');
       if (!body) return;
 
       try {
@@ -1248,7 +1735,8 @@
           if (!this._searchFilter) return true;
           const q = this._searchFilter.toLowerCase().trim();
           const code = (s.meetingCode || '').toLowerCase();
-          const cleanT = cleanMeetingTitle(s.title, s.meetingCode).toLowerCase();
+          const rawClean = cleanMeetingTitle(s.title, s.meetingCode);
+          const cleanT = (rawClean && !isStaticMeetUiTitle(rawClean) ? rawClean : '').toLowerCase();
           return code.includes(q) || cleanT.includes(q);
         });
 
@@ -1300,7 +1788,8 @@
             this.renderHistoryList();
           });
 
-          const cleanT = cleanMeetingTitle(s.title, s.meetingCode);
+          const rawClean = cleanMeetingTitle(s.title, s.meetingCode);
+          const cleanT = (rawClean && !isStaticMeetUiTitle(rawClean)) ? rawClean : '';
           const displayName = cleanT || s.meetingCode || s.id;
           const titleSpan = document.createElement('span');
           titleSpan.className = 'session-title-text';
@@ -1456,7 +1945,7 @@
         errEl.textContent = `Error rendering sessions: ${err?.message || err}`;
         body.appendChild(errEl);
       }
-    }
+    },
 
     inspectSession(session) {
       this._inspectedSession = session;
@@ -1468,7 +1957,8 @@
       historyContainer.style.display = 'none';
       inspectContainer.style.display = 'flex';
 
-      const cleanT = cleanMeetingTitle(session.title, session.meetingCode);
+      const rawClean = cleanMeetingTitle(session.title, session.meetingCode);
+      const cleanT = (rawClean && !isStaticMeetUiTitle(rawClean)) ? rawClean : '';
       const displayName = cleanT || session.meetingCode || 'Meet';
       const lineCount = (session.utterances || []).length;
       const subtitle = cleanT && session.meetingCode && cleanT.toLowerCase() !== session.meetingCode.toLowerCase()
@@ -1524,11 +2014,11 @@
         card.appendChild(textDiv);
         inspectBody.appendChild(card);
       }
-    }
+    },
 
     // High-performance incremental sync for live call view
     syncDrawerEntries() {
-      const body = this.shadowRoot.getElementById('drawer-body');
+      const body = this.shadowRoot?.getElementById('drawer-body');
       if (!body) return;
 
       const emptyEl = this.shadowRoot.getElementById('empty-state');
@@ -1605,30 +2095,404 @@
         body.scrollTop = body.scrollHeight;
       }
     }
+  };
+
+  function initPanelController(host) {
+    if (!host) return host;
+    if (!host.shadowRoot && typeof host.attachShadow === 'function') {
+      host.attachShadow({ mode: 'open' });
+    }
+    if (!host.__meetTranscriptAttached) {
+      host._transcript = [];
+      host._renderedCards = new Map();
+      host._captionsActive = false;
+      host._isDrawerOpen = false;
+      host._activeTab = 'live';
+      host._historySessions = [];
+      host._selectedSessionIds = new Set();
+      host._inspectedSession = null;
+      host._searchFilter = '';
+      host._sinkSettingsOpen = false;
+      host._sinkState = {
+        reachable: null,
+        enabled: loadSinkConfig().enabled,
+        syncing: false,
+        noteRelPath: ''
+      };
+
+      for (const [name, fn] of Object.entries(PanelControllerPrototype)) {
+        host[name] = fn.bind(host);
+      }
+      host.__meetTranscriptAttached = true;
+    }
+    return host;
   }
 
-  // Register Web Component with versioned tag
-  if (!customElements.get(TAG_NAME)) {
-    customElements.define(TAG_NAME, MeetTranscriptPanel);
+  function registerCustomElement() {
+    if (typeof window === 'undefined' || typeof HTMLElement === 'undefined') return false;
+    try {
+      const ce = typeof customElements !== 'undefined' ? customElements : window.customElements;
+      if (!ce || typeof ce.get !== 'function' || typeof ce.define !== 'function') {
+        return false;
+      }
+      if (ce.get(TAG_NAME)) {
+        return true;
+      }
+
+      class MeetTranscriptPanel extends HTMLElement {
+        constructor() {
+          super();
+          initPanelController(this);
+        }
+
+        connectedCallback() {
+          if (!this.__meetTranscriptMounted) {
+            this.mount();
+          }
+        }
+      }
+
+      ce.define(TAG_NAME, MeetTranscriptPanel);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ==========================================
-  // Core Recorder Engine with Session Persistence
+  // Core Recorder Engine with Session Persistence & meet-sink Sync
   // ==========================================
   const initialMeetingCode = getMeetingCode() || 'meet-call';
   const state = {
     sessionId: null,
     sessionStartTime: null,
     meetingCode: initialMeetingCode,
-    meetingTitle: resolveMeetingTitle(initialMeetingCode) || document.title || 'Google Meet',
+    meetingTitle: getBestSessionTitle(initialMeetingCode),
     transcript: [], // Array of { id, speaker, avatar, timestamp, text }
     seenElementMap: new WeakMap(), // Element -> { entry, speaker }
     captionsActive: false,
+    inCall: false,
+    sinkStarted: false,
+    sinkReachable: null,
+    sinkSyncing: false,
+    syncedUpdatedAt: 0,
+    noteRelPath: '',
+    lastSyncedTitle: '',
+    lastHeartbeatAt: 0,
+    lastBackfillAt: 0,
+    leaveClickedAt: 0,
+    lastPageUnloadSentAt: 0,
     hudElement: null,
     observer: null,
     observedContainer: null,
     lastUpdated: Date.now()
   };
+
+  function updateHudSinkState() {
+    const cfg = loadSinkConfig();
+    state.hudElement?.setSinkState({
+      enabled: cfg.enabled,
+      reachable: state.sinkReachable,
+      syncing: state.sinkSyncing,
+      noteRelPath: state.noteRelPath
+    });
+  }
+
+  // --- Local meet-sink HTTP Transport (GM_xmlhttpRequest + fetch fallback) ---
+  function sinkRequest(method, path, body) {
+    const cfg = loadSinkConfig();
+    const url = `${cfg.url}${path}`;
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Meet-Sink': '1'
+    };
+    if (cfg.authToken) {
+      headers.Authorization = `Bearer ${cfg.authToken}`;
+    }
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+
+    function finishResponse(status, responseText) {
+      let data = null;
+      if (responseText) {
+        try {
+          data = JSON.parse(responseText);
+        } catch {
+          data = null;
+        }
+      }
+      if (status >= 200 && status < 300) {
+        state.sinkReachable = true;
+        return { ok: true, status, data };
+      }
+      if (status > 0) {
+        state.sinkReachable = true;
+        return { ok: false, status, data, error: data?.error || `HTTP ${status}` };
+      }
+      state.sinkReachable = false;
+      return { ok: false, status: 0, data: null, error: 'offline' };
+    }
+
+    function finishOffline(err) {
+      state.sinkReachable = false;
+      return { ok: false, status: 0, data: null, error: err?.message || 'offline' };
+    }
+
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((resolve) => {
+        try {
+          GM_xmlhttpRequest({
+            method,
+            url,
+            headers,
+            data: payload,
+            timeout: SINK_REQUEST_TIMEOUT_MS,
+            onload: (res) => resolve(finishResponse(res?.status || 0, res?.responseText || '')),
+            onerror: (err) => resolve(finishOffline(err)),
+            ontimeout: () => resolve(finishOffline(new Error('timeout'))),
+            onabort: () => resolve(finishOffline(new Error('aborted')))
+          });
+        } catch (err) {
+          resolve(finishOffline(err));
+        }
+      });
+    }
+
+    if (typeof GM !== 'undefined' && typeof GM?.xmlHttpRequest === 'function') {
+      return new Promise((resolve) => {
+        try {
+          const maybePromise = GM.xmlHttpRequest({
+            method,
+            url,
+            headers,
+            data: payload,
+            timeout: SINK_REQUEST_TIMEOUT_MS,
+            onload: (res) => resolve(finishResponse(res?.status || 0, res?.responseText || '')),
+            onerror: (err) => resolve(finishOffline(err)),
+            ontimeout: () => resolve(finishOffline(new Error('timeout'))),
+            onabort: () => resolve(finishOffline(new Error('aborted')))
+          });
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            maybePromise.then(
+              (res) => resolve(finishResponse(res?.status || 0, res?.responseText || '')),
+              (err) => resolve(finishOffline(err))
+            );
+          }
+        } catch (err) {
+          resolve(finishOffline(err));
+        }
+      });
+    }
+
+    if (typeof fetch === 'function') {
+      return (async () => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), SINK_REQUEST_TIMEOUT_MS) : null;
+        try {
+          const fetchOpts = {
+            method,
+            headers,
+            signal: controller ? controller.signal : undefined
+          };
+          if (payload !== undefined && method !== 'GET' && method !== 'HEAD') {
+            fetchOpts.body = payload;
+          }
+          const res = await fetch(url, fetchOpts);
+          const text = await res.text().catch(() => '');
+          return finishResponse(res.status, text);
+        } catch (err) {
+          return finishOffline(err);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      })();
+    }
+
+    return Promise.resolve(finishOffline(new Error('no-transport')));
+  }
+
+  function buildSinkPayload(session, lifecycle) {
+    const code = session.meetingCode;
+    let title = '';
+    if (session.id === state.sessionId) {
+      title = getBestSessionTitle(code, session.title);
+    } else {
+      const cleaned = cleanMeetingTitle(session.title, code);
+      title = (cleaned && !isStaticMeetUiTitle(cleaned)) ? cleaned : (isValidMeetingCode(code) ? code : 'Google Meet');
+    }
+
+    return {
+      sessionId: session.id,
+      meetingCode: code,
+      title,
+      startTime: session.startTime,
+      lastUpdated: session.lastUpdated || Date.now(),
+      lifecycle,
+      utterances: Array.isArray(session.utterances) ? session.utterances : []
+    };
+  }
+
+  let sinkTaskQueue = Promise.resolve();
+  function enqueueSinkTask(fn) {
+    const run = sinkTaskQueue.then(fn, fn);
+    sinkTaskQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function syncSessionToSink(session, lifecycle) {
+    if (!session || !session.id || !isValidMeetingCode(session.meetingCode)) {
+      return { ok: false, status: 0, data: null, error: 'invalid-session' };
+    }
+    const body = buildSinkPayload(session, lifecycle);
+    state.sinkSyncing = true;
+    updateHudSinkState();
+    try {
+      const res = await sinkRequest('PUT', `/v1/sessions/${encodeURIComponent(session.id)}`, body);
+      if (res.ok) {
+        const noteRelPath = res.data?.session?.noteRelPath || res.data?.noteRelPath || res.data?.notePath || '';
+        if (session.id === state.sessionId) {
+          state.sinkStarted = true;
+          state.lastSyncedTitle = body.title;
+          if (noteRelPath) {
+            state.noteRelPath = noteRelPath;
+          }
+        }
+        if (body.utterances.length > 0) {
+          await MeetDB.markSessionSynced(session.id, body.lastUpdated, noteRelPath);
+          if (session.id === state.sessionId) {
+            state.syncedUpdatedAt = Math.max(state.syncedUpdatedAt || 0, body.lastUpdated || 0);
+          }
+        }
+      }
+      return res;
+    } finally {
+      state.sinkSyncing = false;
+      updateHudSinkState();
+    }
+  }
+
+  function snapshotCurrentSession() {
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return null;
+    const bestTitle = getBestSessionTitle(state.meetingCode, state.meetingTitle);
+    state.meetingTitle = bestTitle;
+    return {
+      id: state.sessionId,
+      meetingCode: state.meetingCode,
+      title: bestTitle,
+      startTime: state.sessionStartTime,
+      lastUpdated: state.lastUpdated || Date.now(),
+      utterances: state.transcript.slice()
+    };
+  }
+
+  let sinkLiveDebounceTimeout = null;
+  function clearSinkLiveDebounce() {
+    if (sinkLiveDebounceTimeout) {
+      clearTimeout(sinkLiveDebounceTimeout);
+      sinkLiveDebounceTimeout = null;
+    }
+  }
+
+  function syncCurrentSessionToSink(lifecycle, { force = false } = {}) {
+    const cfg = loadSinkConfig();
+    if (!force && !cfg.enabled) return Promise.resolve(null);
+    const snapshot = snapshotCurrentSession();
+    if (!snapshot) return Promise.resolve(null);
+    return enqueueSinkTask(() => syncSessionToSink(snapshot, lifecycle));
+  }
+
+  function scheduleSinkLiveSync() {
+    const cfg = loadSinkConfig();
+    if (!cfg.enabled) return;
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return;
+    clearSinkLiveDebounce();
+    sinkLiveDebounceTimeout = setTimeout(() => {
+      sinkLiveDebounceTimeout = null;
+      if (state.inCall) {
+        state.lastHeartbeatAt = Date.now();
+        syncCurrentSessionToSink('live');
+      }
+    }, SINK_LIVE_DEBOUNCE_MS);
+  }
+
+  async function openCurrentSessionNote() {
+    const snapshot = snapshotCurrentSession();
+    if (!snapshot) {
+      state.hudElement?.showToast('Join a meeting URL first to open its note.');
+      return;
+    }
+    const lifecycle = state.inCall ? 'live' : 'prejoin';
+    const body = buildSinkPayload(snapshot, lifecycle);
+    state.sinkSyncing = true;
+    updateHudSinkState();
+    try {
+      const res = await sinkRequest('POST', `/v1/sessions/${encodeURIComponent(snapshot.id)}/open`, body);
+      if (res.ok) {
+        const noteRelPath = res.data?.session?.noteRelPath || res.data?.noteRelPath || res.data?.notePath || '';
+        state.sinkStarted = true;
+        state.lastSyncedTitle = body.title;
+        if (noteRelPath) {
+          state.noteRelPath = noteRelPath;
+        }
+        if (body.utterances.length > 0) {
+          await MeetDB.markSessionSynced(snapshot.id, body.lastUpdated, noteRelPath);
+          state.syncedUpdatedAt = Math.max(state.syncedUpdatedAt || 0, body.lastUpdated || 0);
+        }
+        state.hudElement?.showToast('Opened note in Obsidian');
+      } else if (res.status === 401 || res.status === 403) {
+        state.hudElement?.showToast('meet-sink auth failed — check token in ⚙️ Sink');
+      } else {
+        state.hudElement?.showToast('meet-sink offline (run: meet-sink service status)');
+      }
+    } finally {
+      state.sinkSyncing = false;
+      updateHudSinkState();
+    }
+  }
+
+  let backfillInProgress = false;
+  async function syncHistoryBackfill({ forceAll = false, manual = false } = {}) {
+    if (backfillInProgress) return { synced: 0, skipped: true };
+    const cfg = loadSinkConfig();
+    if (!manual && !cfg.enabled) return { synced: 0, skipped: true };
+
+    backfillInProgress = true;
+    state.lastBackfillAt = Date.now();
+    try {
+      const allSessions = await MeetDB.listFullSessions();
+      const dirty = allSessions.filter(s => (s.lastUpdated || 0) > (s.syncedUpdatedAt || 0));
+      const targets = dirty.length > 0 ? dirty : (forceAll ? allSessions : []);
+
+      if (!targets.length) {
+        if (manual) {
+          const snapshot = snapshotCurrentSession();
+          if (snapshot) {
+            const res = await syncCurrentSessionToSink(state.inCall ? 'live' : 'prejoin', { force: true });
+            return { synced: res?.ok ? 1 : 0, total: 1, res };
+          }
+        }
+        const healthRes = await sinkRequest('GET', '/v1/health');
+        updateHudSinkState();
+        return { synced: 0, total: 0, res: healthRes };
+      }
+
+      let synced = 0;
+      let lastRes = null;
+      for (const session of targets) {
+        if (!isValidMeetingCode(session.meetingCode)) continue;
+        const lifecycle = (session.id === state.sessionId && state.inCall) ? 'live' : 'backfill';
+        const res = await enqueueSinkTask(() => syncSessionToSink(session, lifecycle));
+        lastRes = res;
+        if (res.ok) {
+          synced++;
+        } else if (!state.sinkReachable) {
+          break;
+        }
+      }
+      return { synced, total: targets.length, res: lastRes };
+    } finally {
+      backfillInProgress = false;
+    }
+  }
 
   // --- Session Lifecycle & Persistence ---
   let persistTimeout = null;
@@ -1641,7 +2505,7 @@
   }
 
   async function persistSessionNow() {
-    if (!state.sessionId) return;
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return;
     if (!state.transcript || state.transcript.length === 0) return;
     state.lastUpdated = Date.now();
     const resolvedTitle = resolveMeetingTitle(state.meetingCode);
@@ -1651,66 +2515,92 @@
     const sessionData = {
       id: state.sessionId,
       meetingCode: state.meetingCode,
-      title: state.meetingTitle || document.title || 'Google Meet',
+      title: getBestSessionTitle(state.meetingCode, state.meetingTitle),
       startTime: state.sessionStartTime,
       lastUpdated: state.lastUpdated,
+      syncedUpdatedAt: state.syncedUpdatedAt || 0,
+      noteRelPath: state.noteRelPath || '',
       utteranceCount: state.transcript.length,
       utterances: state.transcript
     };
     await MeetDB.saveSession(sessionData);
   }
 
-  // --- Title Observer & Auto-Sync ---
+  // --- Continuous Title Sync (Zero 10s Timeout Cliff) ---
   let titleObserver = null;
-  function setupTitleObserver() {
-    function checkAndUpdate() {
-      const resolved = resolveMeetingTitle(state.meetingCode);
-      if (resolved && resolved !== state.meetingTitle) {
-        state.meetingTitle = resolved;
-        if (state.sessionId) {
-          MeetDB.updateSessionTitle(state.sessionId, resolved);
-        }
-        if (state.hudElement && typeof state.hudElement.refreshHistory === 'function') {
-          state.hudElement.refreshHistory();
-        }
+  function syncMeetingTitle() {
+    if (!isValidMeetingCode(state.meetingCode)) return;
+    const resolved = resolveMeetingTitle(state.meetingCode);
+    if (resolved && resolved !== state.meetingTitle) {
+      state.meetingTitle = resolved;
+      if (state.sessionId && state.transcript.length > 0) {
+        MeetDB.updateSessionTitle(state.sessionId, resolved);
       }
+      if (state.hudElement && typeof state.hudElement.refreshHistory === 'function') {
+        state.hudElement.refreshHistory();
+      }
+      if (state.inCall || state.sinkStarted) {
+        syncCurrentSessionToSink(state.inCall ? 'live' : 'prejoin');
+      }
+    } else if (resolved && (state.inCall || state.sinkStarted) && resolved !== state.lastSyncedTitle) {
+      syncCurrentSessionToSink(state.inCall ? 'live' : 'prejoin');
     }
+  }
 
-    checkAndUpdate();
+  function setupTitleObserver() {
+    syncMeetingTitle();
 
     const titleNode = document.querySelector('title');
     if (!titleObserver && titleNode && window.MutationObserver) {
       titleObserver = new MutationObserver(() => {
-        checkAndUpdate();
+        syncMeetingTitle();
       });
       titleObserver.observe(titleNode, { subtree: true, characterData: true, childList: true });
     }
-
-    // Staged fallbacks for late single-page-app title hydration
-    setTimeout(checkAndUpdate, 1000);
-    setTimeout(checkAndUpdate, 2500);
-    setTimeout(checkAndUpdate, 5000);
-    setTimeout(checkAndUpdate, 10000);
   }
 
-  async function initSession() {
-    state.meetingCode = getMeetingCode() || 'meet-call';
-    state.meetingTitle = resolveMeetingTitle(state.meetingCode) || state.meetingCode;
+  async function initSession(targetCode) {
+    const code = targetCode || getMeetingCode() || 'meet-call';
+    state.meetingCode = code;
+
+    if (!isValidMeetingCode(code)) {
+      state.sessionId = null;
+      state.sessionStartTime = null;
+      state.meetingTitle = 'Google Meet';
+      state.transcript = [];
+      state.syncedUpdatedAt = 0;
+      state.noteRelPath = '';
+      state.lastSyncedTitle = '';
+      state.lastUpdated = Date.now();
+      state.hudElement?.updateTranscript(state.transcript);
+      updateHudSinkState();
+      return;
+    }
+
+    state.meetingTitle = getBestSessionTitle(code);
 
     // Migrate any legacy localStorage or sessionStorage records first
     await MeetDB.migrateLegacyStorage();
 
-    // 1. Check if active session ID is stored in sessionStorage for this browser tab
-    let activeSessionId = sessionStorage.getItem('gmeet_active_session_id');
+    // 1. Check if active session ID is stored in sessionStorage for this browser tab (and matches meetingCode)
+    let activeSessionId = null;
+    try {
+      activeSessionId = sessionStorage.getItem('gmeet_active_session_id');
+    } catch {}
     let activeSession = null;
 
     if (activeSessionId) {
-      activeSession = await MeetDB.getSession(activeSessionId);
+      const candidate = await MeetDB.getSession(activeSessionId);
+      if (candidate && candidate.meetingCode === code) {
+        activeSession = candidate;
+      } else {
+        activeSessionId = null;
+      }
     }
 
     // 2. If not found, check if a recent session exists for this meetingCode within 30 min of last activity
     if (!activeSession) {
-      const latest = await MeetDB.getLatestSessionForCode(state.meetingCode);
+      const latest = await MeetDB.getLatestSessionForCode(code);
       if (latest && (Date.now() - (latest.lastUpdated || 0)) < SESSION_INACTIVITY_LIMIT_MS) {
         activeSession = latest;
         activeSessionId = latest.id;
@@ -1718,41 +2608,167 @@
     }
 
     // 3. Resume active session or fork new session
+    let needsPersist = false;
     if (activeSession) {
       state.sessionId = activeSession.id;
       state.sessionStartTime = activeSession.startTime || Date.now();
       state.transcript = activeSession.utterances || [];
-      state.lastUpdated = Date.now();
-      if (activeSession.title && activeSession.title !== 'Google Meet') {
-        state.meetingTitle = activeSession.title;
+      state.syncedUpdatedAt = activeSession.syncedUpdatedAt || 0;
+      state.noteRelPath = activeSession.noteRelPath || '';
+      state.lastUpdated = activeSession.lastUpdated || Date.now();
+      state.meetingTitle = getBestSessionTitle(code, activeSession.title);
+      if (state.transcript.length > 0 && state.meetingTitle !== activeSession.title) {
+        needsPersist = true;
       }
       console.log(`[MeetTranscript] Resumed existing session ${state.sessionId} with ${state.transcript.length} utterances.`);
     } else {
       const now = Date.now();
-      state.sessionId = `${state.meetingCode}_${now}`;
+      state.sessionId = `${code}_${now}`;
       state.sessionStartTime = now;
       state.transcript = [];
+      state.syncedUpdatedAt = 0;
+      state.noteRelPath = '';
+      state.lastSyncedTitle = '';
       state.lastUpdated = now;
       console.log(`[MeetTranscript] Started new session ${state.sessionId}.`);
 
       // Migrate any legacy sessionStorage transcript if present
       try {
-        const legacyRaw = sessionStorage.getItem(`gmeet_transcript_${state.meetingCode}`);
+        const legacyRaw = sessionStorage.getItem(`gmeet_transcript_${code}`);
         if (legacyRaw) {
           const legacy = JSON.parse(legacyRaw);
           if (Array.isArray(legacy) && legacy.length) {
             state.transcript = legacy;
+            needsPersist = true;
             console.log(`[MeetTranscript] Migrated ${legacy.length} utterances from legacy sessionStorage into new session.`);
           }
         }
       } catch {}
     }
 
-    sessionStorage.setItem('gmeet_active_session_id', state.sessionId);
+    try {
+      sessionStorage.setItem('gmeet_active_session_id', state.sessionId);
+    } catch {}
     setupTitleObserver();
-    if (state.transcript.length > 0) {
+    if (needsPersist && state.transcript.length > 0) {
       await persistSessionNow();
     }
+    state.hudElement?.updateTranscript(state.transcript);
+    updateHudSinkState();
+  }
+
+  function handleExplicitLeaveAction(fromClick = false) {
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return;
+    if (fromClick) {
+      state.leaveClickedAt = Date.now();
+    }
+    if (!state.inCall && !state.sinkStarted) return;
+
+    clearSinkLiveDebounce();
+    const wasInCall = state.inCall;
+    state.inCall = false;
+    state.captionsActive = false;
+    state.hudElement?.setCaptionsActive(false);
+
+    if (state.transcript.length > 0) {
+      flushSessionSync();
+      persistSessionNow();
+    }
+    if (wasInCall || state.sinkStarted) {
+      syncCurrentSessionToSink('left_call');
+    }
+  }
+
+  function syncCallLifecycleState() {
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) {
+      state.inCall = false;
+      return;
+    }
+
+    const inCallNow = isCurrentlyInCall();
+    if (!inCallNow && state.leaveClickedAt) {
+      state.leaveClickedAt = 0;
+    }
+
+    const wasInCall = state.inCall;
+
+    if (!wasInCall && inCallNow) {
+      if (state.leaveClickedAt && (Date.now() - state.leaveClickedAt) < 5000) {
+        return;
+      }
+      state.leaveClickedAt = 0;
+      state.inCall = true;
+      state.sinkStarted = true;
+      state.lastHeartbeatAt = Date.now();
+      const resolved = resolveMeetingTitle(state.meetingCode);
+      if (resolved) {
+        state.meetingTitle = resolved;
+      }
+      // Immediately create/update Obsidian stub note at call start (even with 0 utterances)
+      syncCurrentSessionToSink('live');
+      return;
+    }
+
+    if (wasInCall && !inCallNow) {
+      handleExplicitLeaveAction(false);
+      return;
+    }
+
+    if (state.inCall && (Date.now() - state.lastHeartbeatAt) >= SINK_HEARTBEAT_INTERVAL_MS) {
+      state.lastHeartbeatAt = Date.now();
+      syncCurrentSessionToSink('live');
+    }
+  }
+
+  let routeTransitionPromise = Promise.resolve();
+  function handleRouteChange(nextCode) {
+    routeTransitionPromise = routeTransitionPromise.then(async () => {
+      if (nextCode === state.meetingCode) return;
+
+      clearSinkLiveDebounce();
+      if (persistTimeout) {
+        clearTimeout(persistTimeout);
+        persistTimeout = null;
+      }
+
+      if (state.sessionId && isValidMeetingCode(state.meetingCode)) {
+        if (state.transcript.length > 0) {
+          flushSessionSync();
+          await persistSessionNow();
+        }
+        if (state.inCall) {
+          await syncCurrentSessionToSink('left_call');
+        }
+      }
+
+      if (state.observer) {
+        state.observer.disconnect();
+        state.observer = null;
+      }
+      state.observedContainer = null;
+      state.seenElementMap = new WeakMap();
+      state.inCall = false;
+      state.captionsActive = false;
+      state.sinkStarted = false;
+      state.syncedUpdatedAt = 0;
+      state.noteRelPath = '';
+      state.lastSyncedTitle = '';
+      state.lastHeartbeatAt = 0;
+      state.leaveClickedAt = 0;
+      state.transcript = [];
+
+      state.hudElement?.updateTranscript(state.transcript);
+      state.hudElement?.setCaptionsActive(false);
+
+      await initSession(nextCode);
+      syncCallLifecycleState();
+      syncMeetingTitle();
+      ensureCaptionsOn();
+      setupCaptionObserver();
+    }).catch((err) => {
+      console.warn('[MeetTranscript] Route transition error:', err);
+    });
+    return routeTransitionPromise;
   }
 
   // --- Caption Enforcer (Accessibility-Based Selectors) ---
@@ -1798,8 +2814,8 @@
   }
 
   function ensureCaptionsOn() {
-    const inCall = !!document.querySelector('[aria-label*="leave" i], [aria-label*="call controls" i], [role="region"][aria-label*="call" i]');
-    if (!inCall) return;
+    const inCall = isCurrentlyInCall() || !!document.querySelector('[role="region"][aria-label*="call" i]');
+    if (!inCall || isPostCallScreen()) return;
 
     const btn = findCaptionButton();
     if (btn) {
@@ -1949,6 +2965,9 @@
     if (updated) {
       state.hudElement?.updateTranscript(state.transcript);
       persistSessionDebounced();
+      if (state.inCall) {
+        scheduleSinkLiveSync();
+      }
     }
   }
 
@@ -1978,7 +2997,8 @@
   function formatSessionMarkdown(session) {
     const lines = [];
     const code = session.meetingCode || 'meet-call';
-    const cleanT = cleanMeetingTitle(session.title, code);
+    const rawClean = cleanMeetingTitle(session.title, code);
+    const cleanT = (rawClean && !isStaticMeetUiTitle(rawClean)) ? rawClean : '';
     const title = cleanT ? `${cleanT} (${code})` : (session.title || code);
     const dateStr = session.startTime ? getDateString(new Date(session.startTime)) : getDateString();
     const utterances = session.utterances || [];
@@ -2005,7 +3025,8 @@
 
   function formatSessionJSON(session) {
     const code = session.meetingCode || 'meet-call';
-    const cleanT = cleanMeetingTitle(session.title, code);
+    const rawClean = cleanMeetingTitle(session.title, code);
+    const cleanT = (rawClean && !isStaticMeetUiTitle(rawClean)) ? rawClean : '';
     const out = {
       sessionId: session.id,
       meetingTitle: cleanT || session.title || 'Google Meet',
@@ -2094,99 +3115,205 @@
     }, 200);
   }
 
-  // --- HUD Mounting ---
+  // --- HUD Mounting (Custom Element + Isolated Content-World Fallback) ---
   function mountHUD() {
     let hud = document.querySelector(TAG_NAME);
     if (!hud) {
       hud = document.createElement(TAG_NAME);
+      initPanelController(hud);
       document.body.appendChild(hud);
+      if (!hud.__meetTranscriptMounted) {
+        hud.mount();
+      }
+    } else {
+      initPanelController(hud);
+      if (!hud.__meetTranscriptMounted) {
+        hud.mount();
+      }
     }
     state.hudElement = hud;
 
-    hud.addEventListener('transcript-export', (e) => {
-      const format = e.detail?.format;
-      const currentSessionData = {
-        id: state.sessionId,
-        meetingCode: state.meetingCode,
-        title: state.meetingTitle || resolveMeetingTitle(state.meetingCode) || document.title,
-        startTime: state.sessionStartTime,
-        lastUpdated: state.lastUpdated,
-        utterances: state.transcript
-      };
+    if (!hud.__meetTranscriptListenersBound) {
+      hud.addEventListener('transcript-export', (e) => {
+        const format = e.detail?.format;
+        const currentSessionData = {
+          id: state.sessionId,
+          meetingCode: state.meetingCode,
+          title: getBestSessionTitle(state.meetingCode, state.meetingTitle),
+          startTime: state.sessionStartTime,
+          lastUpdated: state.lastUpdated,
+          utterances: state.transcript
+        };
 
-      if (format === 'copy-markdown') {
-        const md = formatSessionMarkdown(currentSessionData);
-        navigator.clipboard.writeText(md).then(() => hud.showToast('Markdown copied to clipboard!'));
-      } else if (format === 'copy-vtt') {
-        const vtt = formatSessionWebVTT(currentSessionData);
-        navigator.clipboard.writeText(vtt).then(() => hud.showToast('WebVTT copied for Anarlog!'));
-      } else if (format === 'download-vtt') {
-        const vtt = formatSessionWebVTT(currentSessionData);
-        downloadFile(getExportFilename(currentSessionData, 'vtt'), vtt, 'text/vtt;charset=utf-8');
-        hud.showToast('WebVTT downloaded.');
-      } else if (format === 'download-markdown') {
-        const md = formatSessionMarkdown(currentSessionData);
-        downloadFile(getExportFilename(currentSessionData, 'md'), md, 'text/markdown');
-        hud.showToast('Markdown downloaded.');
-      } else if (format === 'download-json') {
-        const json = formatSessionJSON(currentSessionData);
-        downloadFile(getExportFilename(currentSessionData, 'json'), json, 'application/json');
-        hud.showToast('JSON downloaded.');
-      }
-    });
+        if (format === 'copy-markdown') {
+          const md = formatSessionMarkdown(currentSessionData);
+          navigator.clipboard.writeText(md).then(() => hud.showToast('Markdown copied to clipboard!'));
+        } else if (format === 'copy-vtt') {
+          const vtt = formatSessionWebVTT(currentSessionData);
+          navigator.clipboard.writeText(vtt).then(() => hud.showToast('WebVTT copied for Anarlog!'));
+        } else if (format === 'download-vtt') {
+          const vtt = formatSessionWebVTT(currentSessionData);
+          downloadFile(getExportFilename(currentSessionData, 'vtt'), vtt, 'text/vtt;charset=utf-8');
+          hud.showToast('WebVTT downloaded.');
+        } else if (format === 'download-markdown') {
+          const md = formatSessionMarkdown(currentSessionData);
+          downloadFile(getExportFilename(currentSessionData, 'md'), md, 'text/markdown');
+          hud.showToast('Markdown downloaded.');
+        } else if (format === 'download-json') {
+          const json = formatSessionJSON(currentSessionData);
+          downloadFile(getExportFilename(currentSessionData, 'json'), json, 'application/json');
+          hud.showToast('JSON downloaded.');
+        }
+      });
+
+      hud.addEventListener('sink-open-note', () => {
+        openCurrentSessionNote();
+      });
+
+      hud.addEventListener('sink-config-changed', (e) => {
+        const cfg = e.detail?.config || loadSinkConfig();
+        updateHudSinkState();
+        if (e.detail?.announce) {
+          hud.showToast(cfg.enabled ? 'Sink settings saved (Auto-sync ON)' : 'Sink settings saved (Auto-sync OFF)');
+        }
+        if (cfg.enabled) {
+          syncHistoryBackfill({ manual: false });
+        }
+      });
+
+      hud.addEventListener('sink-sync-history', async () => {
+        const res = await syncHistoryBackfill({ forceAll: true, manual: true });
+        if (res.synced > 0) {
+          hud.showToast(`Synced ${res.synced} session(s) to Obsidian`);
+        } else if (state.sinkReachable === false) {
+          hud.showToast('meet-sink offline (run: meet-sink service status)');
+        } else {
+          hud.showToast('No sessions needed syncing.');
+        }
+      });
+
+      hud.__meetTranscriptListenersBound = true;
+    }
 
     hud.updateTranscript(state.transcript);
     hud.setCaptionsActive(state.captionsActive);
+    updateHudSinkState();
   }
 
   // --- Flush on Page Hide / Unload ---
   function flushSessionSync() {
-    if (!state.sessionId || !state.transcript || state.transcript.length === 0) return;
+    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return;
+    if (!state.transcript || state.transcript.length === 0) return;
     const resolvedTitle = resolveMeetingTitle(state.meetingCode);
     if (resolvedTitle) state.meetingTitle = resolvedTitle;
     const sessionData = {
       id: state.sessionId,
       meetingCode: state.meetingCode,
-      title: state.meetingTitle || document.title || 'Google Meet',
+      title: getBestSessionTitle(state.meetingCode, state.meetingTitle),
       startTime: state.sessionStartTime,
       lastUpdated: Date.now(),
+      syncedUpdatedAt: state.syncedUpdatedAt || 0,
+      noteRelPath: state.noteRelPath || '',
       utteranceCount: state.transcript.length,
       utterances: state.transcript
     };
     MeetDB._saveFallback(sessionData);
   }
 
-  window.addEventListener('pagehide', () => {
+  function handlePageUnload() {
+    const now = Date.now();
+    if (now - state.lastPageUnloadSentAt < 1000) return;
+    state.lastPageUnloadSentAt = now;
+
+    clearSinkLiveDebounce();
     flushSessionSync();
     persistSessionNow();
-  });
-  window.addEventListener('beforeunload', () => {
-    flushSessionSync();
-    persistSessionNow();
-  });
+
+    if (state.sessionId && isValidMeetingCode(state.meetingCode) && (state.sinkStarted || state.transcript.length > 0)) {
+      syncCurrentSessionToSink('page_unload');
+    }
+  }
 
   // --- Main Initialization ---
   async function init() {
     await initSession();
     mountHUD();
+    syncCallLifecycleState();
     ensureCaptionsOn();
     setupCaptionObserver();
     setupTitleObserver();
 
-    // Lightweight periodic check (3s): ensures captions are enabled and observer is active
-    // Does NOT use document.body subtree observers to avoid DOM mutation loops and high CPU/RAM usage
+    state.lastBackfillAt = Date.now();
+    setTimeout(() => {
+      syncHistoryBackfill({ manual: false });
+    }, 2000);
+
+    // Lightweight periodic check (3s): handles SPA route transitions, continuous title sync,
+    // call lifecycle transitions, caption enforcement, HUD resilience, and 30s backfill/heartbeat
     setInterval(() => {
+      const nextCode = getMeetingCode() || 'meet-call';
+      if (nextCode !== state.meetingCode) {
+        handleRouteChange(nextCode);
+        return;
+      }
+
+      syncMeetingTitle();
+      syncCallLifecycleState();
       ensureCaptionsOn();
       setupCaptionObserver();
       if (!document.querySelector(TAG_NAME)) {
         mountHUD();
       }
+
+      if ((Date.now() - state.lastBackfillAt) >= SINK_HEARTBEAT_INTERVAL_MS) {
+        syncHistoryBackfill({ manual: false });
+      }
     }, 3000);
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  if (globalThis.__MEET_TRANSCRIPT_TEST_HOOK__) {
+    globalThis.__MEET_TRANSCRIPT_EXPORTS__ = {
+      cleanMeetingTitle,
+      isValidMeetingCode,
+      isStaticMeetUiTitle,
+      resolveMeetingTitle,
+      getMeetingCode,
+      isCurrentlyInCall,
+      isPostCallScreen,
+      stripBoundaryOverlap,
+      formatSessionWebVTT,
+      formatSessionMarkdown,
+      getExportFilename
+    };
+  }
+
+  if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+    registerCustomElement();
+
+    window.addEventListener('pagehide', handlePageUnload);
+    window.addEventListener('beforeunload', handlePageUnload);
+    window.addEventListener('popstate', () => {
+      const nextCode = getMeetingCode() || 'meet-call';
+      if (nextCode !== state.meetingCode) {
+        handleRouteChange(nextCode);
+      }
+    });
+
+    // Capture explicit "Leave call" clicks immediately before DOM teardown
+    document.addEventListener('click', (e) => {
+      const target = e.target;
+      const leaveBtn = target && typeof target.closest === 'function'
+        ? target.closest('[aria-label*="Leave call" i]')
+        : null;
+      if (leaveBtn) {
+        handleExplicitLeaveAction(true);
+      }
+    }, { capture: true });
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
   }
 })();

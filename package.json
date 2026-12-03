@@ -1,12 +1,24 @@
 {
   "name": "meet-transcript",
-  "version": "1.6.1",
-  "description": "A lightweight, zero-dependency userscript that automatically enforces closed captions on Google Meet calls and records a speaker-attributed, real-time transcript.",
+  "version": "1.7.0",
+  "description": "A lightweight, zero-dependency userscript and local Obsidian Markdown sink daemon for Google Meet live closed-caption transcripts.",
   "main": "meet-transcript.user.js",
+  "bin": {
+    "meet-sink": "./sink/cli.mjs"
+  },
+  "files": [
+    "sink/",
+    "meet-transcript.user.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
-    "check": "node --check meet-transcript.user.js && oxlint"
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check meet-transcript.user.js && oxlint && node --test test/*.test.mjs"
   },
   "repository": {
     "type": "git",

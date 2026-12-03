@@ -2,10 +2,14 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "env": {
     "browser": true,
+    "node": true,
     "es2024": true
   },
   "globals": {
-    "GM_info": "readonly"
+    "GM_info": "readonly",
+    "GM_xmlhttpRequest": "readonly",
+    "unsafeWindow": "readonly",
+    "GM": "readonly"
   },
   "categories": {
     "correctness": "error",

@@ -1,13 +1,20 @@
 # Google Meet Auto-Captions & Live Transcript Recorder
 
-A lightweight, zero-dependency userscript that automatically enforces closed captions on Google Meet calls and records a speaker-attributed, real-time transcript.
+A lightweight, zero-dependency userscript and companion local Obsidian Markdown sink (`meet-sink`) that automatically enforces closed captions on Google Meet calls, records a speaker-attributed real-time transcript, and streams a single-writer 3-file note workflow into your Obsidian vault.
 
-All injected UI is encapsulated in an isolated Custom Element Web Component (`<meet-transcript-panel>`) with Shadow DOM and full compliance with Google Meet's strict `TrustedTypes` Content Security Policy (CSP).
+All injected UI is encapsulated in an isolated Custom Element Web Component (`<meet-transcript-panel-v5>`) with Shadow DOM and full compliance with Google Meet's strict `TrustedTypes` Content Security Policy (CSP).
 
 ---
 
 ## Features
 
+- **Automatic Obsidian Vault Persistence ([meet-sink](./sink/cli.mjs))**:
+  - Streams live transcripts over `GM_xmlhttpRequest` to a zero-dependency localhost daemon (`127.0.0.1:27182`) managed natively via `meet-sink service install` (`launchd` on macOS, `systemd --user` on Linux)—works even when Obsidian is closed.
+  - **Conflict-Free 3-File Single-Writer Layout**: Creates a human-owned meeting note stub (`Meetings/YYYY-MM-DD HHmm <Title>.md`) on call start so you can take live notes immediately, while atomically writing `<sessionId>-transcript.md` and `<sessionId>-summary.md` in `Meetings/_artifacts/` and unifying all three into one scrollable Obsidian view via native `![[...]]` transclusion.
+  - **One-Click `📝 Note` Launcher**: Opens the active call's note directly in Obsidian (`obsidian://open`) from either the pre-join greenroom or mid-call without triggering Meet's `beforeunload` prompt.
+  - **Unix Post-Call Hook (`onSessionEndCommand`)**: Fires any Stage 3 enhancer script or agent (`opencode run`, LiteLLM script, etc.) after hangup + rejoin grace window (`60s`) or missed-heartbeat timeout (`180s`), passing `MEET_NOTE_PATH`, `MEET_TRANSCRIPT_PATH`, `MEET_TRANSCRIPT_JSON_PATH`, and `MEET_SUMMARY_PATH`.
+  - **Offline Queue & Backfill**: Tracks a `syncedUpdatedAt` cursor in `MeetTranscriptDB` so calls recorded while `meet-sink` is stopped automatically backfill later (and standalone users without `meet-sink` experience zero regressions).
+- **Continuous Title & SPA Route Resolution**: Continuously resolves meeting titles across SPA route transitions (`/landing` → `/abc-defg-hij`) and arbitrarily long waits on the pre-join greenroom screen without timeout cliffs.
 - **Transcription by Default & WAI-ARIA Accessibility Selectors**: Transcription is enabled automatically upon joining using stable accessibility selectors (`button[aria-label*="caption" i]:not([aria-label*="setting" i])` and `[role="button"]`), completely avoiding brittle, obfuscated internal classnames or minified attributes like `jsname`. The enforcer inspects standard WAI-ARIA accessibility states (`aria-pressed="false"` / `"Turn on captions"` vs `aria-pressed="true"` / `"Turn off captions"`) before acting—ensuring it only enables captions when inactive and never accidentally toggles off active captions.
 - **IndexedDB Session-Keyed Persistence**: Transcripts are automatically stored in an asynchronous client database (`MeetTranscriptDB`). Sessions are uniquely keyed by `${meetingCode}_${sessionStartTime}`, ensuring recurring calendar meetings don't overwrite or uncontrollably merge earlier discussions.
 - **30-Minute Inactivity Resume**: If you reload, disconnect, or navigate back within **30 minutes of when the session was last active** (`lastUpdated`), the recorder seamlessly resumes your active session. Joining after 30+ minutes of inactivity automatically forks a clean, separate session.
@@ -42,12 +49,54 @@ All injected UI is encapsulated in an isolated Custom Element Web Component (`<m
 
 ## Installation
 
-### With Tampermonkey or Violentmonkey
+### 1. Userscript (Tampermonkey or Violentmonkey)
 1. Install the [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/) browser extension.
 2. Create a new script in your userscript manager.
-3. Paste the contents of [`meet-transcript.user.js`](./meet-transcript.user.js).
-4. Save and ensure the script is enabled.
+3. Paste the contents of [meet-transcript.user.js](./meet-transcript.user.js) (or install directly from its raw URL).
+4. Save and ensure the script is enabled (`@grant GM_xmlhttpRequest` allows localhost sync to `127.0.0.1:27182`).
 5. Join any Google Meet call (`https://meet.google.com/*`).
+
+### 2. Automatic Obsidian Vault Sink (`meet-sink` CLI — Optional)
+
+Install `meet-sink` clonelessly on your laptop and register the native background service (`launchd` on macOS, `systemd --user` on Linux):
+
+```bash
+# Install globally without cloning
+bun install -g github:chen-ye/meet-cc-transcript
+# or: npm install -g github:chen-ye/meet-cc-transcript
+
+# Configure your Obsidian vault directory and start the background service
+meet-sink service install --vault-dir "~/Documents/Obsidian"
+
+# Verify service health
+meet-sink service status
+```
+
+*(For local development inside a checkout, run `npm link` or invoke `node ./sink/cli.mjs` directly.)*
+
+#### Managing Configuration & Stage 3 Post-Call Hooks
+
+Configuration lives at `~/.config/meet-sink/config.json` and is managed via [meet-sink](./sink/cli.mjs):
+
+```bash
+# Inspect active configuration
+meet-sink config show
+
+# Configure a Stage 3 post-call summary/agent hook
+meet-sink config set --on-session-end 'opencode run "Summarize $MEET_NOTE_PATH and $MEET_TRANSCRIPT_PATH into $MEET_SUMMARY_PATH"'
+
+# Preview or manually re-run Stage 3 for an existing session
+meet-sink session list
+meet-sink hook run <session-id> --dry-run
+```
+
+Hook commands receive:
+- `MEET_SESSION_ID`, `MEET_CODE`, `MEET_TITLE`
+- `MEET_VAULT_DIR`, `MEET_OBSIDIAN_ROOT`
+- `MEET_NOTE_PATH` — human meeting note (`Meetings/YYYY-MM-DD HHmm <Title>.md`)
+- `MEET_TRANSCRIPT_PATH` — live Markdown transcript (`Meetings/_artifacts/<sessionId>-transcript.md`)
+- `MEET_TRANSCRIPT_JSON_PATH` — structured JSON utterances (`Meetings/_artifacts/<sessionId>-transcript.json`)
+- `MEET_SUMMARY_PATH` — Stage 3 output file embedded via `![[...]]` (`Meetings/_artifacts/<sessionId>-summary.md`)
 
 ---
 
