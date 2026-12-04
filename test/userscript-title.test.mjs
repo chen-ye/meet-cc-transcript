@@ -144,7 +144,109 @@ function createMockDomNode(tagName) {
   return node;
 }
 
-function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', customElements = null, requests = [], localStorageSeed = {} } = {}) {
+function makeIdbReq(executor) {
+  const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+  queueMicrotask(() => {
+    try {
+      executor(req);
+    } catch (err) {
+      req.error = err;
+      req.onerror?.({ target: req });
+    }
+  });
+  return req;
+}
+
+function createMockIndexedDB(seedSessions = []) {
+  const idbSessions = new Map();
+  for (const s of seedSessions) {
+    if (s && s.id) idbSessions.set(s.id, structuredClone(s));
+  }
+
+  const db = {
+    objectStoreNames: {
+      contains: () => true
+    },
+    createObjectStore() {
+      return { createIndex() {} };
+    },
+    transaction(_storeName, _mode) {
+      const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+      let pendingOps = 0;
+      const scheduleComplete = () => {
+        pendingOps += 1;
+        queueMicrotask(() => {
+          pendingOps -= 1;
+          if (pendingOps === 0) tx.oncomplete?.({ target: tx });
+        });
+      };
+
+      const store = {
+        put(val) {
+          scheduleComplete();
+          return makeIdbReq((req) => {
+            if (val && val.id) idbSessions.set(val.id, structuredClone(val));
+            req.result = val?.id;
+            req.onsuccess?.({ target: req });
+          });
+        },
+        get(id) {
+          scheduleComplete();
+          return makeIdbReq((req) => {
+            const found = idbSessions.get(id);
+            req.result = found ? structuredClone(found) : undefined;
+            req.onsuccess?.({ target: req });
+          });
+        },
+        getAll() {
+          scheduleComplete();
+          return makeIdbReq((req) => {
+            req.result = Array.from(idbSessions.values()).map((s) => structuredClone(s));
+            req.onsuccess?.({ target: req });
+          });
+        },
+        delete(id) {
+          scheduleComplete();
+          return makeIdbReq((req) => {
+            idbSessions.delete(id);
+            req.onsuccess?.({ target: req });
+          });
+        },
+        index(indexName) {
+          return {
+            getAll(key) {
+              scheduleComplete();
+              return makeIdbReq((req) => {
+                req.result = Array.from(idbSessions.values())
+                  .filter((s) => s[indexName] === key)
+                  .map((s) => structuredClone(s));
+                req.onsuccess?.({ target: req });
+              });
+            }
+          };
+        }
+      };
+
+      return Object.assign(tx, {
+        objectStore: () => store
+      });
+    }
+  };
+
+  return {
+    idbSessions,
+    indexedDB: {
+      open() {
+        return makeIdbReq((req) => {
+          req.result = db;
+          req.onsuccess?.({ target: req });
+        });
+      }
+    }
+  };
+}
+
+function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', customElements = null, requests = [], localStorageSeed = {}, indexedDBSeed = [] } = {}) {
   const source = readFileSync(userscriptPath, 'utf8');
   const appendedToBody = [];
   const createdPolicies = [];
@@ -156,6 +258,7 @@ function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', cu
   const localMap = new Map(Object.entries(localStorageSeed));
   const sessionMap = new Map();
   const activeTimers = new Set();
+  const { indexedDB: mockIndexedDB, idbSessions } = createMockIndexedDB(indexedDBSeed);
 
   function trackedSetTimeout(fn, delay, ...args) {
     const id = setTimeout(() => {
@@ -215,6 +318,7 @@ function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', cu
     location: { pathname },
     customElements,
     trustedTypes: null,
+    indexedDB: mockIndexedDB,
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push(fn);
@@ -268,6 +372,7 @@ function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', cu
       get length() { return localMap.size; },
       key(i) { return Array.from(localMap.keys())[i] || null; }
     },
+    indexedDB: mockIndexedDB,
     sessionStorage: {
       getItem(k) { return sessionMap.has(k) ? sessionMap.get(k) : null; },
       setItem(k, v) { sessionMap.set(k, String(v)); },
@@ -296,6 +401,7 @@ function createSandboxHarness({ pathname = '/landing', title = 'Google Meet', cu
     intervals,
     bySelector,
     localMap,
+    idbSessions,
     cleanup() {
       for (const id of activeTimers) {
         clearTimeout(id);
@@ -734,9 +840,8 @@ test('MeetDB history backfill syncs unsynced sessions and advances syncedUpdated
     pathname: '/landing',
     title: 'Google Meet',
     requests,
-    localStorageSeed: {
-      meet_session_index: JSON.stringify([oldSessionId]),
-      [`meet_session_${oldSessionId}`]: JSON.stringify({
+    indexedDBSeed: [
+      {
         id: oldSessionId,
         meetingCode: 'xyz-mnop-qrs',
         title: 'Offline Retrospective',
@@ -753,8 +858,8 @@ test('MeetDB history backfill syncs unsynced sessions and advances syncedUpdated
             text: 'Offline session line.'
           }
         ]
-      })
-    }
+      }
+    ]
   });
   t.after(() => harness.cleanup());
 
@@ -771,9 +876,37 @@ test('MeetDB history backfill syncs unsynced sessions and advances syncedUpdated
   assert.equal(requests[0].body.title, 'Offline Retrospective');
   assert.equal(requests[0].body.utterances.length, 1);
 
-  const updatedStored = JSON.parse(harness.localMap.get(`meet_session_${oldSessionId}`));
+  const updatedStored = harness.idbSessions.get(oldSessionId);
   assert.equal(updatedStored.syncedUpdatedAt, 1794500600000);
   assert.equal(updatedStored.noteRelPath, 'Meetings/2026-11-12 Test.md');
+});
+
+test('MeetDB migrates legacy localStorage meet_session_* snapshots to IndexedDB and purges them from localStorage', async (t) => {
+  const legacyId = 'abc-defg-hij_1794500000000';
+  const harness = createSandboxHarness({
+    pathname: '/landing',
+    title: 'Google Meet',
+    localStorageSeed: {
+      meet_session_index: JSON.stringify([legacyId]),
+      [`meet_session_${legacyId}`]: JSON.stringify({
+        id: legacyId,
+        meetingCode: 'abc-defg-hij',
+        title: 'Legacy Call',
+        startTime: 1794500000000,
+        lastUpdated: 1794500600000,
+        utteranceCount: 1,
+        utterances: [{ speaker: 'Sam', timestamp: '10:00:00', text: 'Migrated line.' }]
+      })
+    }
+  });
+  t.after(() => harness.cleanup());
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(harness.localMap.has('meet_session_index'), false);
+  assert.equal(harness.localMap.has(`meet_session_${legacyId}`), false);
+  const migrated = harness.idbSessions.get(legacyId);
+  assert.ok(migrated, 'expected legacy session migrated to IndexedDB');
+  assert.equal(migrated.utterances[0].text, 'Migrated line.');
 });
 
 test('getMeetingCode and getPageMeetingState resolve route variants and 4-state lifecycle', () => {
@@ -972,4 +1105,58 @@ test('email-only Google Account aria-label keeps name empty until (You) badge hy
   ]);
   await harness.tickInterval();
   assert.equal(selfBtn.textContent, 'Alex Rivera');
+});
+
+test('HUD gripper drags, clamps to viewport, persists position, resets on dblclick, and renders anchor-positioned popover markup', async (t) => {
+  const harness = createSandboxHarness({
+    pathname: '/abc-defg-hij',
+    title: 'Meet - abc-defg-hij'
+  });
+  t.after(() => harness.cleanup());
+
+  await new Promise((r) => setTimeout(r, 20));
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  assert.ok(panel, 'expected panel');
+
+  // Verify modern web markup & CSS primitives in rendered Shadow DOM
+  const shadowHtml = panel.shadowRoot.innerHTML;
+  assert.match(shadowHtml, /id="hud-gripper"/);
+  assert.match(shadowHtml, /anchor-name:\s*--meet-hud-pill/);
+  assert.match(shadowHtml, /@supports\s*\(position-area:\s*block-start\)/);
+  assert.match(shadowHtml, /position-anchor:\s*--meet-hud-pill/);
+  assert.match(shadowHtml, /position-try-fallbacks:\s*flip-block,\s*flip-inline,\s*flip-block flip-inline/);
+  assert.match(shadowHtml, /id="drawer"[^>]*popover="manual"/);
+  assert.match(shadowHtml, /id="btn-toggle-drawer"[^>]*commandfor="drawer"[^>]*command="toggle-popover"/);
+  assert.match(shadowHtml, /transition-behavior:\s*allow-discrete/);
+  assert.match(shadowHtml, /@starting-style/);
+
+  // Pointer drag on gripper updates clamped HUD position and persists to localStorage
+  const gripper = panel.shadowRoot.getElementById('hud-gripper');
+  gripper.dispatchEvent({ type: 'pointerdown', pointerId: 1, pointerType: 'mouse', button: 0, clientX: 50, clientY: 100 });
+  gripper.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 250, clientY: 220 });
+  gripper.dispatchEvent({ type: 'pointerup', pointerId: 1 });
+
+  const saved = JSON.parse(harness.localMap.get('meet_hud_position_v1'));
+  assert.deepEqual(saved, { x: 220, y: 200 });
+  assert.equal(panel._hudPosition.x, 220);
+  assert.equal(panel._hudPosition.y, 200);
+
+  // Extreme coordinates clamp inside viewport bounds
+  const clamped = panel.setHudPosition(99999, -500);
+  assert.equal(clamped.y, 8);
+  assert.ok(clamped.x <= 1440 - 8);
+
+  // Keyboard arrow nudge moves position
+  gripper.dispatchEvent({ type: 'keydown', key: 'ArrowDown', shiftKey: false, preventDefault() {} });
+  assert.equal(panel._hudPosition.y, 32);
+
+  // Double-click resets position and removes storage key
+  gripper.dispatchEvent({ type: 'dblclick' });
+  assert.equal(panel._hudPosition, null);
+  assert.equal(harness.localMap.has('meet_hud_position_v1'), false);
+
+  // Fallback drawer toggle works in non-popover environments
+  panel.shadowRoot.getElementById('btn-toggle-drawer').dispatchEvent({ type: 'click' });
+  assert.equal(panel._isDrawerOpen, true);
+  assert.equal(panel.shadowRoot.getElementById('drawer').classList.contains('is-open'), true);
 });

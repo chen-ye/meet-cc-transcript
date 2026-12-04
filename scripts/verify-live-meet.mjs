@@ -195,7 +195,7 @@ async function connectCDP(portFilePath) {
         };
         ws.onerror = (err) => {
           clearTimeout(timer);
-          reject(new Error(err?.message || 'CDP WebSocket error'));
+          reject(new Error(err?.error?.message || err?.message || 'CDP WebSocket error'));
         };
       });
       break;
@@ -359,7 +359,8 @@ async function evalJS(send, sessionId, expression) {
     sessionId,
   );
   if (res.exceptionDetails) {
-    throw new Error(`Page eval error: ${res.exceptionDetails.text || JSON.stringify(res.exceptionDetails)}`);
+    const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || JSON.stringify(res.exceptionDetails);
+    throw new Error(`Page eval error: ${desc}`);
   }
   return res.result?.value;
 }
@@ -498,6 +499,17 @@ async function main() {
       { timeoutMs: 25000, label: 'real Meet room page load' },
     );
 
+    if (opts.inject) {
+      const localUserscript = fs.readFileSync(USERSCRIPT_PATH, 'utf8');
+      await evalJS(send, sessionId, localUserscript);
+    }
+
+    // Wait for userscript HUD mount (and any IndexedDB migration of localStorage unload snapshots) before touching localStorage
+    await waitFor(
+      async () => (await evalJS(send, sessionId, 'Boolean(document.querySelector("meet-transcript-panel-v5")?.shadowRoot)')) || null,
+      { timeoutMs: 20000, label: 'userscript HUD mount' },
+    );
+
     savedLocalStorage = JSON.parse(
       await evalJS(
         send,
@@ -505,7 +517,8 @@ async function main() {
         `JSON.stringify({
           sink: localStorage.getItem('meet_sink_config_v1'),
           fmt: localStorage.getItem('meet_self_format'),
-          custom: localStorage.getItem('meet_custom_self_name')
+          custom: localStorage.getItem('meet_custom_self_name'),
+          hudPos: localStorage.getItem('meet_hud_position_v1')
         })`,
       ),
     );
@@ -515,13 +528,10 @@ async function main() {
       sessionId,
       `localStorage.setItem('meet_sink_config_v1', JSON.stringify({ enabled: true, url: 'http://127.0.0.1:${opts.port}', authToken: '' }));
        localStorage.removeItem('meet_self_format');
-       localStorage.removeItem('meet_custom_self_name');`,
+       localStorage.removeItem('meet_custom_self_name');
+       localStorage.removeItem('meet_hud_position_v1');
+       document.querySelector('meet-transcript-panel-v5')?.resetHudPosition?.();`,
     );
-
-    if (opts.inject) {
-      const localUserscript = fs.readFileSync(USERSCRIPT_PATH, 'utf8');
-      await evalJS(send, sessionId, localUserscript);
-    }
 
     const waitingState = await waitFor(
       async () => {
@@ -560,10 +570,11 @@ async function main() {
     assert.match(openedUris[0], new RegExp(`${mintedCode}\\.md$`), 'prejoin note must use room code, not static lobby heading');
 
     const prejoinSessions = await engine.listSessions();
-    assert.equal(prejoinSessions.length, 1);
-    assert.equal(prejoinSessions[0].status, 'prejoin');
+    const prejoinSession = prejoinSessions.find((s) => s.meetingCode === mintedCode);
+    assert.ok(prejoinSession, `expected prejoin session for ${mintedCode}`);
+    assert.equal(prejoinSession.status, 'prejoin');
 
-    const noteAbsPath = path.join(vaultDir, prejoinSessions[0].noteRelPath);
+    const noteAbsPath = path.join(vaultDir, prejoinSession.noteRelPath);
     const origNote = await fsp.readFile(noteAbsPath, 'utf8');
     const editedNote = origNote.replace('## Notes\n- ', '## Notes\n- Live Meet verification note\n');
     await fsp.writeFile(noteAbsPath, editedNote, 'utf8');
@@ -619,7 +630,8 @@ async function main() {
     await waitFor(
       async () => {
         const list = await engine.listSessions();
-        return list[0]?.status === 'live' ? list[0] : null;
+        const cur = list.find((s) => s.meetingCode === mintedCode);
+        return cur?.status === 'live' ? cur : null;
       },
       { timeoutMs: 10000, label: 'meet-sink live status' },
     );
@@ -655,13 +667,70 @@ async function main() {
           const sr = document.querySelector('meet-transcript-panel-v5').shadowRoot;
           const selfRect = sr.getElementById('btn-self-identity').getBoundingClientRect();
           const tabRect = sr.getElementById('tab-live').getBoundingClientRect();
-          return { selfWidth: selfRect.width, tabHeight: tabRect.height };
+          const pillRect = sr.querySelector('.hud-pill').getBoundingClientRect();
+          const drawer = sr.getElementById('drawer');
+          const drawerRect = drawer.getBoundingClientRect();
+          return {
+            selfWidth: selfRect.width,
+            tabHeight: tabRect.height,
+            popoverOpen: drawer.matches(':popover-open'),
+            defaultAbovePill: drawerRect.bottom <= pillRect.top + 1,
+            defaultDrawerTop: Math.round(drawerRect.top),
+            defaultPillTop: Math.round(pillRect.top),
+          };
         })())`,
       ),
     );
     assert.ok(layoutMetrics.selfWidth > 40, `Speaking-as button squished: ${layoutMetrics.selfWidth}px`);
     assert.ok(layoutMetrics.tabHeight < 36, `Live tab wrapped across lines: ${layoutMetrics.tabHeight}px`);
+    assert.equal(layoutMetrics.popoverOpen, true, 'drawer must open as native top-layer popover');
+    assert.equal(layoutMetrics.defaultAbovePill, true, 'drawer must anchor above HUD pill by default');
     shots.push(await saveShot(sessionId, 'real-2-in-call-drawer.png'));
+
+    // Drag gripper to top-right corner and verify native CSS Anchor Positioning flips drawer below & left
+    const anchorFlip = JSON.parse(
+      await evalJS(
+        send,
+        sessionId,
+        `JSON.stringify((() => {
+          const p = document.querySelector('meet-transcript-panel-v5');
+          const sr = p.shadowRoot;
+          const gripper = sr.getElementById('hud-gripper');
+          const pill = sr.querySelector('.hud-pill');
+          const drawer = sr.getElementById('drawer');
+          const startRect = gripper.getBoundingClientRect();
+          const targetX = window.innerWidth - 40;
+          const targetY = 28;
+          gripper.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 7, pointerType: 'mouse', button: 0, clientX: startRect.left + 4, clientY: startRect.top + 4 }));
+          gripper.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 7, pointerType: 'mouse', clientX: targetX, clientY: targetY }));
+          gripper.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, pointerType: 'mouse', clientX: targetX, clientY: targetY }));
+          const pillAfter = pill.getBoundingClientRect();
+          const drawerAfter = drawer.getBoundingClientRect();
+          return {
+            pillLeft: Math.round(pillAfter.left),
+            pillTop: Math.round(pillAfter.top),
+            pillRight: Math.round(pillAfter.right),
+            drawerLeft: Math.round(drawerAfter.left),
+            drawerTop: Math.round(drawerAfter.top),
+            drawerRight: Math.round(drawerAfter.right),
+            drawerBottom: Math.round(drawerAfter.bottom),
+            viewportW: window.innerWidth,
+            viewportH: window.innerHeight,
+            movedRight: pillAfter.left > window.innerWidth * 0.4,
+            flippedBelow: drawerAfter.top >= pillAfter.bottom - 1,
+            insideViewport: drawerAfter.left >= 0 && drawerAfter.right <= window.innerWidth + 1 && drawerAfter.bottom <= window.innerHeight + 1,
+          };
+        })())`,
+      ),
+    );
+    assert.equal(anchorFlip.movedRight, true, `expected pill to move horizontally toward right edge: ${JSON.stringify(anchorFlip)}`);
+    assert.equal(anchorFlip.flippedBelow, true, `expected drawer to flip below pill near top edge: ${JSON.stringify(anchorFlip)}`);
+    assert.equal(anchorFlip.insideViewport, true, `expected flipped drawer inside viewport: ${JSON.stringify(anchorFlip)}`);
+    shots.push(await saveShot(sessionId, 'real-2b-anchor-top-right.png'));
+
+    // Double-click gripper to reset position back to bottom-left
+    await evalJS(send, sessionId, `document.querySelector('meet-transcript-panel-v5').shadowRoot.getElementById('hud-gripper').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await new Promise((r) => setTimeout(r, 150));
 
     const beforeSelf = await evalJS(send, sessionId, `document.querySelector('meet-transcript-panel-v5').shadowRoot.getElementById('btn-self-identity').textContent`);
     await evalJS(send, sessionId, `document.querySelector('meet-transcript-panel-v5').shadowRoot.getElementById('btn-self-identity').click()`);
@@ -718,7 +787,8 @@ async function main() {
     const finalSession = await waitFor(
       async () => {
         const list = await engine.listSessions();
-        return list[0]?.status === 'ended' ? list[0] : null;
+        const cur = list.find((s) => s.meetingCode === mintedCode);
+        return cur?.status === 'ended' ? cur : null;
       },
       { timeoutMs: 12000, label: 'meet-sink ended status' },
     );
@@ -740,6 +810,7 @@ async function main() {
           inCallState,
           postCallState,
           layoutMetrics,
+          anchorFlip,
           capturedCount: capRes.length,
           screenshots: opts.keepScreenshotsDir ? shots : [],
         },
@@ -758,7 +829,9 @@ async function main() {
            if (${JSON.stringify(savedLocalStorage.fmt)} !== null) localStorage.setItem('meet_self_format', ${JSON.stringify(savedLocalStorage.fmt)});
            else localStorage.removeItem('meet_self_format');
            if (${JSON.stringify(savedLocalStorage.custom)} !== null) localStorage.setItem('meet_custom_self_name', ${JSON.stringify(savedLocalStorage.custom)});
-           else localStorage.removeItem('meet_custom_self_name');`,
+           else localStorage.removeItem('meet_custom_self_name');
+           if (${JSON.stringify(savedLocalStorage.hudPos)} !== null) localStorage.setItem('meet_hud_position_v1', ${JSON.stringify(savedLocalStorage.hudPos)});
+           else localStorage.removeItem('meet_hud_position_v1');`,
         );
       } catch {}
     }

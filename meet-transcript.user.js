@@ -21,6 +21,8 @@
   const TAG_NAME = 'meet-transcript-panel-v5';
   const SESSION_INACTIVITY_LIMIT_MS = 30 * 60 * 1000; // 30 minutes of inactivity since last update
   const SINK_CONFIG_STORAGE_KEY = 'meet_sink_config_v1';
+  const HUD_POS_STORAGE_KEY = 'meet_hud_position_v1';
+  const HUD_EDGE_MARGIN = 8;
   const SINK_DEFAULT_URL = 'http://127.0.0.1:27182';
   const SINK_REQUEST_TIMEOUT_MS = 4000;
   const SINK_LIVE_DEBOUNCE_MS = 2000;
@@ -417,10 +419,12 @@
     async getDB() {
       if (this._dbPromise) return this._dbPromise;
       this._dbPromise = new Promise((resolve, reject) => {
-        if (typeof window === 'undefined' || !window.indexedDB) {
+        const idb = (typeof window !== 'undefined' && window.indexedDB) || (typeof indexedDB !== 'undefined' ? indexedDB : null);
+        if (!idb) {
+          this._dbPromise = null;
           return reject(new Error('IndexedDB not supported'));
         }
-        const req = indexedDB.open(this.DB_NAME, this.DB_VERSION);
+        const req = idb.open(this.DB_NAME, this.DB_VERSION);
         req.onupgradeneeded = (e) => {
           const db = e.target.result;
           if (!db.objectStoreNames.contains(this.STORE_NAME)) {
@@ -446,7 +450,7 @@
     async saveSession(session) {
       try {
         const db = await this.getDB();
-        return await new Promise((resolve, reject) => {
+        await new Promise((resolve, reject) => {
           const tx = db.transaction(this.STORE_NAME, 'readwrite');
           const store = tx.objectStore(this.STORE_NAME);
           const req = store.put(session);
@@ -456,8 +460,7 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        console.warn('[MeetTranscript] saveSession falling back to localStorage:', err);
-        this._saveFallback(session);
+        console.warn('[MeetTranscript] saveSession failed:', err);
       }
     },
 
@@ -490,7 +493,6 @@
       } catch (err) {
         console.warn('[MeetTranscript] updateSessionTitle error:', err);
       }
-      this._updateTitleFallback(id, title);
     },
 
     async markSessionSynced(id, syncedUpdatedAt, noteRelPath = '') {
@@ -522,7 +524,6 @@
       } catch (err) {
         console.warn('[MeetTranscript] markSessionSynced error:', err);
       }
-      this._markSyncedFallback(id, syncedUpdatedAt, noteRelPath);
     },
 
     async getSession(id) {
@@ -538,7 +539,8 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        return this._getFallback(id);
+        console.warn('[MeetTranscript] getSession error:', err);
+        return null;
       }
     },
 
@@ -561,7 +563,8 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        return this._getLatestFallback(meetingCode);
+        console.warn('[MeetTranscript] getLatestSessionForCode error:', err);
+        return null;
       }
     },
 
@@ -579,18 +582,8 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        console.warn('[MeetTranscript] listSessions using localStorage fallback:', err);
-        sessions = this._listFallback();
-      }
-
-      // Merge any sessions from localStorage fallback not yet in IndexedDB
-      const fallbackSessions = this._listFallback();
-      const existingIds = new Set(sessions.map(s => s.id));
-      for (const fs of fallbackSessions) {
-        if (!existingIds.has(fs.id)) {
-          sessions.push(fs);
-          existingIds.add(fs.id);
-        }
+        console.warn('[MeetTranscript] listSessions failed:', err);
+        sessions = [];
       }
 
       // Filter out empty ghost sessions (0 utterances) and sort descending by lastUpdated
@@ -647,9 +640,8 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        // Continue to fallback
+        console.warn('[MeetTranscript] deleteSession error:', err);
       }
-      this._deleteFallback(id);
     },
 
     async deleteSessions(ids) {
@@ -666,17 +658,28 @@
           tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
         });
       } catch (err) {
-        // Continue to fallback
+        console.warn('[MeetTranscript] deleteSessions error:', err);
       }
-      ids.forEach(id => this._deleteFallback(id));
     },
 
     async migrateLegacyStorage() {
-      // 1. Scan sessionStorage for any gmeet_transcript_*
+      let db = null;
       try {
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const key = sessionStorage.key(i);
-          if (key && key.startsWith('gmeet_transcript_')) {
+        db = await this.getDB();
+      } catch {
+        return;
+      }
+      if (!db) return;
+
+      // 1. Scan sessionStorage for any legacy gmeet_transcript_*
+      try {
+        if (typeof sessionStorage !== 'undefined') {
+          const keys = [];
+          for (let i = 0; i < sessionStorage.length; i++) {
+            const key = sessionStorage.key(i);
+            if (key && key.startsWith('gmeet_transcript_')) keys.push(key);
+          }
+          for (const key of keys) {
             const code = key.replace('gmeet_transcript_', '');
             const raw = sessionStorage.getItem(key);
             if (!raw) continue;
@@ -694,129 +697,74 @@
                   utteranceCount: utterances.length,
                   utterances
                 });
-                console.log(`[MeetTranscript] Migrated legacy sessionStorage transcript for ${code} (${utterances.length} lines)`);
               }
             }
+            sessionStorage.removeItem(key);
           }
         }
       } catch (e) {
         console.warn('[MeetTranscript] sessionStorage legacy scan failed:', e);
       }
 
-      // 2. Scan localStorage for any gmeet_transcript_*
+      // 2. Migrate and remove any legacy localStorage gmeet_transcript_* or old meet_session_* snapshots
       try {
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && key.startsWith('gmeet_transcript_')) {
+        if (typeof localStorage !== 'undefined') {
+          const legacyKeys = [];
+          const snapshotKeys = [];
+          let hasIndex = false;
+          for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key) continue;
+            if (key.startsWith('gmeet_transcript_')) legacyKeys.push(key);
+            else if (key === 'meet_session_index') hasIndex = true;
+            else if (key.startsWith('meet_session_')) snapshotKeys.push(key);
+          }
+
+          for (const key of legacyKeys) {
             const code = key.replace('gmeet_transcript_', '');
-            const raw = localStorage.getItem(key);
-            if (!raw) continue;
-            const utterances = JSON.parse(raw);
-            if (Array.isArray(utterances) && utterances.length > 0) {
-              const legacyId = `legacy_local_${code}`;
-              const existing = await this.getSession(legacyId);
-              if (!existing) {
-                await this.saveSession({
-                  id: legacyId,
-                  meetingCode: code,
-                  title: `Google Meet (${code})`,
-                  startTime: Date.now() - 3600000,
-                  lastUpdated: Date.now() - 1800000,
-                  utteranceCount: utterances.length,
-                  utterances
-                });
-                console.log(`[MeetTranscript] Migrated legacy localStorage transcript for ${code} (${utterances.length} lines)`);
+            try {
+              const utterances = JSON.parse(localStorage.getItem(key) || 'null');
+              if (Array.isArray(utterances) && utterances.length > 0) {
+                const legacyId = `legacy_local_${code}`;
+                const existing = await this.getSession(legacyId);
+                if (!existing) {
+                  await this.saveSession({
+                    id: legacyId,
+                    meetingCode: code,
+                    title: `Google Meet (${code})`,
+                    startTime: Date.now() - 3600000,
+                    lastUpdated: Date.now() - 1800000,
+                    utteranceCount: utterances.length,
+                    utterances
+                  });
+                }
               }
-            }
+            } catch {}
+            localStorage.removeItem(key);
+          }
+
+          for (const key of snapshotKeys) {
+            try {
+              const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+              if (parsed && parsed.id) {
+                const existing = await this.getSession(parsed.id);
+                const fallbackCount = parsed.utterances?.length || parsed.utteranceCount || 0;
+                const existingCount = existing?.utterances?.length || existing?.utteranceCount || 0;
+                if (!existing || fallbackCount > existingCount || (parsed.lastUpdated || 0) > (existing.lastUpdated || 0)) {
+                  await this.saveSession(parsed);
+                }
+              }
+            } catch {}
+            localStorage.removeItem(key);
+          }
+
+          if (hasIndex) {
+            localStorage.removeItem('meet_session_index');
           }
         }
       } catch (e) {
-        console.warn('[MeetTranscript] localStorage legacy scan failed:', e);
+        console.warn('[MeetTranscript] localStorage legacy migration failed:', e);
       }
-    },
-
-    // --- LocalStorage Fallback Helpers ---
-    _saveFallback(session) {
-      try {
-        const key = `meet_session_${session.id}`;
-        localStorage.setItem(key, JSON.stringify(session));
-        let index = JSON.parse(localStorage.getItem('meet_session_index') || '[]');
-        if (!index.includes(session.id)) {
-          index.unshift(session.id);
-          localStorage.setItem('meet_session_index', JSON.stringify(index));
-        }
-      } catch {}
-    },
-    _getFallback(id) {
-      try {
-        const raw = localStorage.getItem(`meet_session_${id}`);
-        return raw ? JSON.parse(raw) : null;
-      } catch { return null; }
-    },
-    _getLatestFallback(meetingCode) {
-      const list = this._listFallback();
-      const matching = list.filter(s => s.meetingCode === meetingCode);
-      if (!matching.length) return null;
-      return this._getFallback(matching[0].id);
-    },
-    _listFallback() {
-      try {
-        const index = JSON.parse(localStorage.getItem('meet_session_index') || '[]');
-        const sessions = [];
-        for (const id of index) {
-          const s = this._getFallback(id);
-          if (s) {
-            sessions.push({
-              id: s.id,
-              meetingCode: s.meetingCode,
-              title: s.title,
-              startTime: s.startTime,
-              lastUpdated: s.lastUpdated,
-              syncedUpdatedAt: s.syncedUpdatedAt || 0,
-              noteRelPath: s.noteRelPath || '',
-              utteranceCount: s.utterances ? s.utterances.length : (s.utteranceCount || 0),
-              utterances: s.utterances || []
-            });
-          }
-        }
-        return sessions;
-      } catch { return []; }
-    },
-    _deleteFallback(id) {
-      try {
-        localStorage.removeItem(`meet_session_${id}`);
-        let index = JSON.parse(localStorage.getItem('meet_session_index') || '[]');
-        index = index.filter(x => x !== id);
-        localStorage.setItem('meet_session_index', JSON.stringify(index));
-      } catch {}
-    },
-    _updateTitleFallback(id, title) {
-      try {
-        const key = `meet_session_${id}`;
-        const raw = localStorage.getItem(key);
-        if (raw) {
-          const session = JSON.parse(raw);
-          if (session.title !== title) {
-            session.title = title;
-            session.lastUpdated = Math.max(session.lastUpdated || 0, Date.now());
-          }
-          localStorage.setItem(key, JSON.stringify(session));
-        }
-      } catch {}
-    },
-    _markSyncedFallback(id, syncedUpdatedAt, noteRelPath = '') {
-      try {
-        const key = `meet_session_${id}`;
-        const raw = localStorage.getItem(key);
-        if (raw) {
-          const session = JSON.parse(raw);
-          session.syncedUpdatedAt = Math.max(session.syncedUpdatedAt || 0, syncedUpdatedAt || 0);
-          if (noteRelPath) {
-            session.noteRelPath = noteRelPath;
-          }
-          localStorage.setItem(key, JSON.stringify(session));
-        }
-      } catch {}
     }
   };
 
@@ -858,6 +806,44 @@
       }
     } catch {}
     return sanitized;
+  }
+
+  function loadHudPosition() {
+    try {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(HUD_POS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.x === 'number' && Number.isFinite(parsed.x) && typeof parsed?.y === 'number' && Number.isFinite(parsed.y)) {
+        return { x: Math.round(parsed.x), y: Math.round(parsed.y) };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveHudPosition(pos) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      if (!pos) {
+        localStorage.removeItem(HUD_POS_STORAGE_KEY);
+        return;
+      }
+      localStorage.setItem(HUD_POS_STORAGE_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+    } catch {}
+  }
+
+  function supportsNativePopover() {
+    return typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+  }
+
+  function supportsNativeInvokerCommands() {
+    return typeof HTMLButtonElement !== 'undefined' && 'commandForElement' in HTMLButtonElement.prototype;
+  }
+
+  function supportsAnchorPositioning() {
+    return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area', 'block-start');
   }
 
   // ==========================================
@@ -1006,16 +992,200 @@
       const container = this.shadowRoot?.getElementById('toast-container');
       if (!container) return;
 
+      const text = String(message || '');
+      if (typeof document !== 'undefined' && typeof document.ariaNotify === 'function') {
+        try {
+          document.ariaNotify(text);
+        } catch {}
+      } else {
+        const liveRegion = this.shadowRoot?.getElementById('sr-live-region');
+        if (liveRegion) {
+          liveRegion.textContent = '';
+          liveRegion.textContent = text;
+        }
+      }
+
+      if (supportsNativePopover() && typeof container.showPopover === 'function') {
+        try {
+          if (!container.matches?.(':popover-open')) {
+            container.showPopover();
+          }
+        } catch {}
+      }
+
       const toast = document.createElement('div');
       toast.className = 'hud-toast';
-      toast.textContent = message;
+      toast.textContent = text;
       container.appendChild(toast);
 
-      setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(8px)';
-        setTimeout(() => toast.remove(), 350);
-      }, 2500);
+      const dismiss = () => {
+        if (toast.matches?.(':focus-within')) {
+          setTimeout(dismiss, 1000);
+          return;
+        }
+        toast.classList.add('is-leaving');
+        setTimeout(() => {
+          toast.remove();
+          if (supportsNativePopover() && typeof container.hidePopover === 'function' && container.children?.length === 0) {
+            try {
+              if (container.matches?.(':popover-open')) {
+                container.hidePopover();
+              }
+            } catch {}
+          }
+        }, 250);
+      };
+
+      setTimeout(dismiss, 2500);
+    },
+
+    setHudPosition(x, y, { persist = true } = {}) {
+      const pill = this.shadowRoot?.querySelector?.('.hud-pill');
+      const rect = typeof pill?.getBoundingClientRect === 'function'
+        ? pill.getBoundingClientRect()
+        : (typeof this.getBoundingClientRect === 'function' ? this.getBoundingClientRect() : null);
+      const pillW = rect && rect.width > 0 ? rect.width : 420;
+      const pillH = rect && rect.height > 0 ? rect.height : 42;
+      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440;
+      const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
+
+      const maxX = Math.max(HUD_EDGE_MARGIN, vw - pillW - HUD_EDGE_MARGIN);
+      const maxY = Math.max(HUD_EDGE_MARGIN, vh - pillH - HUD_EDGE_MARGIN);
+      const clampedX = Math.round(Math.min(Math.max(HUD_EDGE_MARGIN, Number(x) || 0), maxX));
+      const clampedY = Math.round(Math.min(Math.max(HUD_EDGE_MARGIN, Number(y) || 0), maxY));
+
+      this._hudPosition = { x: clampedX, y: clampedY };
+      if (this.style && typeof this.style.setProperty === 'function') {
+        this.style.setProperty('--hud-x', `${clampedX}px`);
+        this.style.setProperty('--hud-y', `${clampedY}px`);
+      } else if (this.style) {
+        this.style.left = `${clampedX}px`;
+        this.style.top = `${clampedY}px`;
+      }
+      this.setAttribute('data-positioned', 'true');
+
+      if (persist) {
+        saveHudPosition(this._hudPosition);
+      }
+      if (!supportsAnchorPositioning() && this._isDrawerOpen) {
+        this._syncFallbackDrawerPosition();
+      }
+      return this._hudPosition;
+    },
+
+    resetHudPosition() {
+      this._hudPosition = null;
+      if (this.style && typeof this.style.removeProperty === 'function') {
+        this.style.removeProperty('--hud-x');
+        this.style.removeProperty('--hud-y');
+      }
+      if (typeof this.removeAttribute === 'function') {
+        this.removeAttribute('data-positioned');
+      }
+      saveHudPosition(null);
+      if (!supportsAnchorPositioning() && this._isDrawerOpen) {
+        this._syncFallbackDrawerPosition();
+      }
+    },
+
+    clampHudPosition() {
+      if (!this._hudPosition) return;
+      this.setHudPosition(this._hudPosition.x, this._hudPosition.y, { persist: true });
+    },
+
+    _syncFallbackDrawerPosition() {
+      const drawer = this.shadowRoot?.getElementById('drawer');
+      const pill = this.shadowRoot?.querySelector?.('.hud-pill');
+      if (!drawer || !pill || typeof pill.getBoundingClientRect !== 'function') return;
+
+      const pillRect = pill.getBoundingClientRect();
+      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440;
+      const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
+      const drawerW = Math.min(500, vw - 32);
+      const gap = 10;
+      const spaceAbove = pillRect.top - gap - HUD_EDGE_MARGIN;
+      const spaceBelow = vh - pillRect.bottom - gap - HUD_EDGE_MARGIN;
+      const openBelow = spaceAbove < 280 && spaceBelow > spaceAbove;
+      const maxH = Math.max(200, Math.min(520, openBelow ? spaceBelow : spaceAbove));
+
+      let left = pillRect.left;
+      if (left + drawerW > vw - HUD_EDGE_MARGIN) {
+        left = Math.max(HUD_EDGE_MARGIN, pillRect.right - drawerW);
+      }
+      const top = openBelow
+        ? Math.min(vh - maxH - HUD_EDGE_MARGIN, pillRect.bottom + gap)
+        : Math.max(HUD_EDGE_MARGIN, pillRect.top - maxH - gap);
+
+      drawer.style.left = `${Math.round(left)}px`;
+      drawer.style.top = `${Math.round(top)}px`;
+      drawer.style.bottom = 'auto';
+      drawer.style.right = 'auto';
+      drawer.style.height = `${Math.round(maxH)}px`;
+    },
+
+    _syncDrawerOpenState(isOpen, { restoreFocus = false } = {}) {
+      const btnToggle = this.shadowRoot?.getElementById('btn-toggle-drawer');
+      const drawer = this.shadowRoot?.getElementById('drawer');
+      this._isDrawerOpen = Boolean(isOpen);
+
+      if (btnToggle) {
+        btnToggle.setAttribute('aria-expanded', String(this._isDrawerOpen));
+        btnToggle.classList.toggle('active', this._isDrawerOpen);
+      }
+      if (drawer && !supportsNativePopover()) {
+        drawer.classList.toggle('is-open', this._isDrawerOpen);
+      }
+
+      if (this._isDrawerOpen) {
+        if (!supportsAnchorPositioning()) {
+          this._syncFallbackDrawerPosition();
+        }
+        this.syncSinkConfigInputs();
+        this.refreshHistory();
+        if (this._activeTab === 'live') {
+          this.syncDrawerEntries();
+        }
+      } else if (restoreFocus && typeof btnToggle?.focus === 'function') {
+        btnToggle.focus();
+      }
+    },
+
+    openDrawer() {
+      const drawer = this.shadowRoot?.getElementById('drawer');
+      if (!drawer) return;
+      if (supportsNativePopover() && typeof drawer.showPopover === 'function') {
+        try {
+          if (!drawer.matches?.(':popover-open')) {
+            drawer.showPopover();
+          }
+          return;
+        } catch {}
+      }
+      this._syncDrawerOpenState(true);
+    },
+
+    closeDrawer({ restoreFocus = false } = {}) {
+      const drawer = this.shadowRoot?.getElementById('drawer');
+      if (!drawer) return;
+      this._restoreFocusOnDrawerClose = restoreFocus;
+      if (supportsNativePopover() && typeof drawer.hidePopover === 'function') {
+        try {
+          if (drawer.matches?.(':popover-open')) {
+            drawer.hidePopover();
+          }
+          return;
+        } catch {}
+      }
+      this._restoreFocusOnDrawerClose = false;
+      this._syncDrawerOpenState(false, { restoreFocus });
+    },
+
+    toggleDrawer() {
+      if (this._isDrawerOpen) {
+        this.closeDrawer();
+      } else {
+        this.openDrawer();
+      }
     },
 
     mount() {
@@ -1026,6 +1196,10 @@
       this.setSinkState(this._sinkState);
       this.syncSinkConfigInputs();
       this.refreshHistory();
+      const savedPos = loadHudPosition();
+      if (savedPos) {
+        this.setHudPosition(savedPos.x, savedPos.y, { persist: false });
+      }
       this.__meetTranscriptMounted = true;
     },
 
@@ -1041,564 +1215,890 @@
 
     render() {
       const css = `
-        :host {
-          position: fixed;
-          bottom: 84px;
-          left: 20px;
-          z-index: 100000;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-          font-size: 13px;
-          color: #f1f3f4;
-          user-select: none;
-          -webkit-font-smoothing: antialiased;
-        }
-
-        .hud-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          background: rgba(32, 33, 36, 0.94);
-          backdrop-filter: blur(12px);
-          -webkit-backdrop-filter: blur(12px);
-          padding: 6px 12px;
-          border-radius: 24px;
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
-          transition: all 0.2s ease;
-        }
-
-        .hud-pill:hover {
-          border-color: rgba(255, 255, 255, 0.24);
-        }
-
-        .status-dot {
-          width: 8px;
-          height: 8px;
-          border-radius: 50%;
-          background-color: #34a853;
-          box-shadow: 0 0 8px rgba(52, 168, 83, 0.8);
-          transition: background-color 0.3s, box-shadow 0.3s;
-          flex-shrink: 0;
-        }
-
-        .status-dot.off {
-          background-color: #ea4335;
-          box-shadow: 0 0 8px rgba(234, 67, 53, 0.8);
-        }
-
-        .status-dot.waiting {
-          background-color: #fbbc04;
-          box-shadow: 0 0 8px rgba(251, 188, 4, 0.8);
-        }
-
-        .status-dot.ended {
-          background-color: #9aa0a6;
-          box-shadow: none;
-        }
-
-        .sink-dot {
-          width: 6px;
-          height: 6px;
-          border-radius: 50%;
-          background-color: #9aa0a6;
-          display: inline-block;
-          flex-shrink: 0;
-          transition: background-color 0.25s, box-shadow 0.25s;
-        }
-
-        .sink-dot.online {
-          background-color: #34a853;
-          box-shadow: 0 0 6px rgba(52, 168, 83, 0.8);
-        }
-
-        .sink-dot.offline {
-          background-color: #ea4335;
-          box-shadow: 0 0 6px rgba(234, 67, 53, 0.7);
-        }
-
-        .sink-dot.disabled {
-          background-color: #5f6368;
-        }
-
-        .entry-count {
-          font-weight: 500;
-          color: #e8eaed;
-          min-width: 60px;
-        }
-
-        .hud-btn {
-          background: rgba(255, 255, 255, 0.08);
-          color: #e8eaed;
-          border: 1px solid rgba(255, 255, 255, 0.12);
-          border-radius: 14px;
-          padding: 4px 10px;
-          font-size: 12px;
-          font-weight: 500;
-          cursor: pointer;
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          transition: all 0.15s ease;
-          outline: none;
-          white-space: nowrap;
-        }
-
-        .hud-btn:hover {
-          background: rgba(255, 255, 255, 0.16);
-          border-color: rgba(255, 255, 255, 0.25);
-        }
-
-        .hud-btn.primary {
-          background: #1a73e8;
-          border-color: #1a73e8;
-          color: #ffffff;
-        }
-
-        .hud-btn.primary:hover {
-          background: #1557b0;
-        }
-
-        .hud-btn.active {
-          background: rgba(138, 180, 248, 0.2);
-          border-color: rgba(138, 180, 248, 0.5);
-          color: #8ab4f8;
-        }
-
-        .hud-btn.danger {
-          background: rgba(234, 67, 53, 0.15);
-          border-color: rgba(234, 67, 53, 0.35);
-          color: #f28b82;
-        }
-
-        .hud-btn.danger:hover {
-          background: rgba(234, 67, 53, 0.25);
-          border-color: rgba(234, 67, 53, 0.55);
-        }
-
-        .hud-btn:disabled {
-          opacity: 0.4;
-          cursor: not-allowed;
-        }
-
-        /* Drawer container */
-        .drawer {
-          position: fixed;
-          bottom: 132px;
-          left: 20px;
-          width: min(500px, calc(100vw - 40px));
-          max-height: calc(100vh - 150px);
-          height: 520px;
-          background: rgba(32, 33, 36, 0.98);
-          backdrop-filter: blur(16px);
-          -webkit-backdrop-filter: blur(16px);
-          border: 1px solid rgba(255, 255, 255, 0.16);
-          border-radius: 16px;
-          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-          display: flex;
-          flex-direction: column;
-          overflow: hidden;
-          transition: opacity 0.2s ease, transform 0.2s ease;
-          user-select: text;
-        }
-
-        .drawer.hidden {
-          opacity: 0;
-          pointer-events: none;
-          transform: translateY(12px) scale(0.98);
-        }
-
-        .drawer-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-          padding: 10px 14px;
-          background: rgba(255, 255, 255, 0.04);
-          border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-          font-weight: 600;
-          font-size: 13px;
-        }
-
-        .drawer-tabs {
-          display: flex;
-          gap: 6px;
-          flex-shrink: 0;
-        }
-
-        .tab-btn {
-          background: transparent;
-          border: none;
-          color: #9aa0a6;
-          padding: 4px 8px;
-          border-radius: 12px;
-          font-size: 12px;
-          font-weight: 600;
-          cursor: pointer;
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          white-space: nowrap;
-          flex-shrink: 0;
-          transition: all 0.15s;
-        }
-
-        .tab-btn.active {
-          background: rgba(255, 255, 255, 0.12);
-          color: #ffffff;
-        }
-
-        .badge {
-          background: rgba(255, 255, 255, 0.15);
-          padding: 1px 6px;
-          border-radius: 10px;
-          font-size: 10px;
-        }
-
-        .drawer-header-actions {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          flex-shrink: 0;
-        }
-
-        .version-badge {
-          font-size: 11px;
-          color: #9aa0a6;
-          background: rgba(255, 255, 255, 0.06);
-          border: 1px solid rgba(255, 255, 255, 0.1);
-          border-radius: 10px;
-          padding: 2px 7px;
-          font-weight: 500;
-          letter-spacing: 0.3px;
-          user-select: none;
-        }
-
-        .hud-version-badge {
-          font-size: 10px;
-          padding: 1px 6px;
-        }
-
-        /* Collapsible Sink Settings Strip */
-        .sink-settings {
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-          padding: 10px 14px;
-          background: rgba(138, 180, 248, 0.06);
-          border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-          font-size: 11px;
-        }
-
-        .sink-settings.hidden {
-          display: none;
-        }
-
-        .sink-settings-row {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-        }
-
-        .sink-checkbox-label {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          cursor: pointer;
-          color: #e8eaed;
-          font-weight: 500;
-        }
-
-        .sink-status-text {
-          font-size: 11px;
-          font-weight: 600;
-          color: #9aa0a6;
-        }
-
-        .sink-status-text.online {
-          color: #81c995;
-        }
-
-        .sink-status-text.offline {
-          color: #f28b82;
-        }
-
-        .sink-settings-fields {
-          display: flex;
-          gap: 6px;
-        }
-
-        .sink-input {
-          flex: 1;
-          min-width: 0;
-          box-sizing: border-box;
-          background: rgba(255, 255, 255, 0.08);
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          border-radius: 8px;
-          padding: 5px 8px;
-          color: #f1f3f4;
-          font-size: 11px;
-          outline: none;
-        }
-
-        .sink-input:focus {
-          border-color: #8ab4f8;
-        }
-
-        .sink-settings-actions {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-        }
-
-        .sink-note-path {
-          margin-left: auto;
-          color: #9aa0a6;
-          font-size: 10px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-          max-width: 190px;
-        }
-
-        .drawer-body {
-          flex: 1;
-          overflow-y: auto;
-          padding: 12px 14px;
-          display: flex;
-          flex-direction: column;
-          gap: 10px;
-          font-size: 13px;
-          line-height: 1.45;
-        }
-
-        .drawer-body::-webkit-scrollbar {
-          width: 6px;
-        }
-
-        .drawer-body::-webkit-scrollbar-thumb {
-          background: rgba(255, 255, 255, 0.2);
-          border-radius: 3px;
-        }
-
-        .entry-card {
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid rgba(255, 255, 255, 0.06);
-          padding: 9px 12px;
-          border-radius: 10px;
-          border-left: 3px solid #8ab4f8;
-          transition: background 0.15s;
-        }
-
-        .entry-card:hover {
-          background: rgba(255, 255, 255, 0.07);
-        }
-
-        .entry-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          margin-bottom: 5px;
-          font-size: 11px;
-          color: #9aa0a6;
-        }
-
-        .entry-speaker-group {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-        }
-
-        .entry-avatar {
-          width: 18px;
-          height: 18px;
-          border-radius: 50%;
-          object-fit: cover;
-        }
-
-        .entry-speaker {
-          font-weight: 600;
-          color: #8ab4f8;
-        }
-
-        .entry-text {
-          color: #e8eaed;
-          word-break: break-word;
-        }
-
-        /* History view styles */
-        .history-toolbar {
-          display: flex;
-          flex-direction: column;
-          padding: 8px 14px;
-          background: rgba(255, 255, 255, 0.02);
-          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-          gap: 8px;
-        }
-
-        .history-toolbar-controls {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-        }
-
-        .history-search {
-          width: 100%;
-          box-sizing: border-box;
-          background: rgba(255, 255, 255, 0.08);
-          border: 1px solid rgba(255, 255, 255, 0.12);
-          border-radius: 8px;
-          padding: 6px 10px;
-          color: white;
-          font-size: 11px;
-          outline: none;
-        }
-
-        .history-search:focus {
-          border-color: #8ab4f8;
-        }
-
-        .history-card {
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid rgba(255, 255, 255, 0.08);
-          border-radius: 10px;
-          padding: 10px 12px;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-        }
-
-        .history-card:hover {
-          border-color: rgba(255, 255, 255, 0.16);
-          background: rgba(255, 255, 255, 0.06);
-        }
-
-        .history-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          font-size: 12px;
-          font-weight: 600;
-        }
-
-        .history-meta {
-          font-size: 11px;
-          color: #9aa0a6;
-          display: flex;
-          flex-wrap: wrap;
-          gap: 8px;
-        }
-
-        .history-preview {
-          font-size: 11px;
-          color: #bdc1c6;
-          background: rgba(0, 0, 0, 0.25);
-          border-left: 2px solid #8ab4f8;
-          padding: 5px 8px;
-          border-radius: 0 4px 4px 0;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-          cursor: pointer;
-        }
-
-        .history-preview:hover {
-          color: #ffffff;
-          background: rgba(0, 0, 0, 0.35);
-        }
-
-        .history-actions {
-          display: flex;
-          align-items: center;
-          flex-wrap: wrap;
-          gap: 6px;
-          margin-top: 4px;
-        }
-
-        .inspect-bar {
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-          padding: 10px 14px;
-          background: rgba(26, 115, 232, 0.15);
-          border-bottom: 1px solid rgba(26, 115, 232, 0.3);
-          font-size: 12px;
-        }
-
-        .inspect-bar-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 10px;
-        }
-
-        .inspect-bar-actions {
-          display: flex;
-          align-items: center;
-          flex-wrap: wrap;
-          gap: 6px;
-        }
-
-        .empty-state {
-          text-align: center;
-          color: #9aa0a6;
-          margin: auto 0;
-          padding: 40px 10px;
-        }
-
-        #toast-container {
-          position: fixed;
-          bottom: 134px;
-          left: 20px;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-          pointer-events: none;
-          z-index: 100001;
-        }
-
-        .hud-toast {
-          background: #1a73e8;
-          color: white;
-          padding: 7px 14px;
-          border-radius: 8px;
-          font-size: 12px;
-          font-weight: 500;
-          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-          transition: opacity 0.3s ease, transform 0.3s ease;
+        @layer tokens, base, components, states;
+
+        @layer tokens {
+          :host {
+            --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            --surface-pill: rgb(32 33 36 / 0.94);
+            --surface-panel: rgb(32 33 36 / 0.97);
+            --surface-subtle: rgb(255 255 255 / 0.04);
+            --surface-hover: rgb(255 255 255 / 0.08);
+            --surface-btn: rgb(255 255 255 / 0.08);
+            --surface-btn-hover: rgb(255 255 255 / 0.16);
+            --border-subtle: rgb(255 255 255 / 0.1);
+            --border-default: rgb(255 255 255 / 0.14);
+            --border-strong: rgb(255 255 255 / 0.22);
+            --text-primary: #f1f3f4;
+            --text-body: #e8eaed;
+            --text-secondary: #9aa0a6;
+            --text-preview: #bdc1c6;
+            --accent: #8ab4f8;
+            --accent-solid: #1a73e8;
+            --accent-solid-hover: #1557b0;
+            --accent-soft: rgb(138 180 248 / 0.18);
+            --accent-tint: rgb(138 180 248 / 0.07);
+            --status-on: #34a853;
+            --status-on-text: #81c995;
+            --status-off: #ea4335;
+            --status-waiting: #fbbc04;
+            --status-ended: #9aa0a6;
+            --danger-text: #f28b82;
+            --danger-bg: rgb(234 67 53 / 0.15);
+            --danger-bg-hover: rgb(234 67 53 / 0.26);
+            --danger-border: rgb(234 67 53 / 0.38);
+            --shadow-pill: 0 6px 20px rgb(0 0 0 / 0.42);
+            --shadow-panel: 0 14px 36px rgb(0 0 0 / 0.56);
+            --shadow-toast: 0 6px 18px rgb(0 0 0 / 0.38);
+            --radius-pill: 999px;
+            --radius-panel: 16px;
+            --radius-card: 10px;
+            --radius-btn: 14px;
+            --radius-input: 8px;
+          }
+        }
+
+        @layer base {
+          :host {
+            position: fixed;
+            left: 20px;
+            bottom: 84px;
+            z-index: 100000;
+            color-scheme: dark;
+            accent-color: var(--accent);
+            font-family: var(--font-sans);
+            font-size: 13px;
+            line-height: 1.4;
+            color: var(--text-primary);
+            -webkit-font-smoothing: antialiased;
+          }
+
+          :host([data-positioned="true"]) {
+            left: var(--hud-x);
+            top: var(--hud-y);
+            right: auto;
+            bottom: auto;
+          }
+
+          ::selection {
+            background: rgb(138 180 248 / 0.32);
+            color: #ffffff;
+          }
+
+          :where(button, input, [tabindex]):focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+          }
+
+          .sr-only {
+            position: fixed;
+            inline-size: 1px;
+            block-size: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: clip;
+            clip-path: inset(50%);
+            white-space: nowrap;
+            border: 0;
+          }
+        }
+
+        @layer components {
+          .hud-pill {
+            anchor-name: --meet-hud-pill;
+            display: inline-flex;
+            align-items: safe center;
+            gap: 8px;
+            background: var(--surface-pill);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            padding-block: 6px;
+            padding-inline: 8px 12px;
+            border-radius: var(--radius-pill);
+            border: 1px solid var(--border-default);
+            box-shadow: var(--shadow-pill);
+            user-select: none;
+            transition: border-color 150ms ease, box-shadow 150ms ease;
+
+            &:hover {
+              border-color: var(--border-strong);
+            }
+
+            &.is-dragging {
+              border-color: var(--accent);
+              box-shadow: 0 10px 28px rgb(0 0 0 / 0.58);
+            }
+          }
+
+          .hud-gripper {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding-block: 4px;
+            padding-inline: 4px;
+            margin-inline-end: -2px;
+            border: 0;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--text-secondary);
+            cursor: grab;
+            touch-action: none;
+            flex-shrink: 0;
+            transition: color 150ms ease, background-color 150ms ease;
+
+            &:hover {
+              color: var(--text-primary);
+              background: var(--surface-hover);
+            }
+
+            &:active {
+              cursor: grabbing;
+              color: var(--accent);
+            }
+
+            & svg {
+              display: block;
+            }
+          }
+
+          .hud-pill.is-dragging .hud-gripper {
+            cursor: grabbing;
+            color: var(--accent);
+          }
+
+          .status-dot {
+            inline-size: 8px;
+            block-size: 8px;
+            border-radius: 50%;
+            background-color: var(--status-on);
+            box-shadow: 0 0 8px rgb(52 168 83 / 0.8);
+            transition: background-color 250ms ease, box-shadow 250ms ease;
+            flex-shrink: 0;
+
+            &.off {
+              background-color: var(--status-off);
+              box-shadow: 0 0 8px rgb(234 67 53 / 0.8);
+            }
+
+            &.waiting {
+              background-color: var(--status-waiting);
+              box-shadow: 0 0 8px rgb(251 188 4 / 0.8);
+            }
+
+            &.ended {
+              background-color: var(--status-ended);
+              box-shadow: none;
+            }
+          }
+
+          .sink-dot {
+            inline-size: 6px;
+            block-size: 6px;
+            border-radius: 50%;
+            background-color: var(--text-secondary);
+            display: inline-block;
+            flex-shrink: 0;
+            transition: background-color 250ms ease, box-shadow 250ms ease;
+
+            &.online {
+              background-color: var(--status-on);
+              box-shadow: 0 0 6px rgb(52 168 83 / 0.8);
+            }
+
+            &.offline {
+              background-color: var(--status-off);
+              box-shadow: 0 0 6px rgb(234 67 53 / 0.7);
+            }
+
+            &.disabled {
+              background-color: #5f6368;
+            }
+          }
+
+          .entry-count {
+            font-weight: 500;
+            color: var(--text-body);
+            min-inline-size: 60px;
+            font-variant-numeric: tabular-nums;
+          }
+
+          .hud-btn {
+            background: var(--surface-btn);
+            color: var(--text-body);
+            border: 1px solid rgb(255 255 255 / 0.12);
+            border-radius: var(--radius-btn);
+            padding-block: 4px;
+            padding-inline: 10px;
+            font: inherit;
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 1.3;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+            transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, scale 120ms ease;
+
+            &:hover:not(:disabled) {
+              background: var(--surface-btn-hover);
+              border-color: var(--border-strong);
+            }
+
+            @media (prefers-reduced-motion: no-preference) {
+              &:active:not(:disabled) {
+                scale: 0.97;
+              }
+            }
+
+            &.compact {
+              font-size: 11px;
+              padding-block: 3px;
+              padding-inline: 7px;
+            }
+
+            &.primary {
+              background: var(--accent-solid);
+              border-color: var(--accent-solid);
+              color: #ffffff;
+
+              &:hover:not(:disabled) {
+                background: var(--accent-solid-hover);
+                border-color: var(--accent-solid-hover);
+              }
+            }
+
+            &.active {
+              background: var(--accent-soft);
+              border-color: rgb(138 180 248 / 0.5);
+              color: var(--accent);
+            }
+
+            &.danger {
+              background: var(--danger-bg);
+              border-color: var(--danger-border);
+              color: var(--danger-text);
+
+              &:hover:not(:disabled) {
+                background: var(--danger-bg-hover);
+                border-color: rgb(234 67 53 / 0.6);
+              }
+            }
+
+            &:disabled {
+              opacity: 0.4;
+              cursor: not-allowed;
+            }
+          }
+
+          /* Top-layer anchored View Panel */
+          .drawer {
+            box-sizing: border-box;
+            inline-size: min(500px, calc(100dvi - 32px));
+            block-size: min(520px, calc(100dvb - 110px));
+            min-block-size: min(260px, calc(100dvb - 96px));
+            background: var(--surface-panel);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid var(--border-default);
+            border-radius: var(--radius-panel);
+            corner-shape: squircle;
+            box-shadow: var(--shadow-panel);
+            color: var(--text-primary);
+            padding: 0;
+            flex-direction: column;
+            overflow: clip;
+            user-select: text;
+            opacity: 0;
+            transition-property: opacity, transform, display, overlay;
+            transition-duration: 180ms;
+            transition-timing-function: ease-out;
+            transition-behavior: allow-discrete;
+
+            @media (prefers-reduced-motion: no-preference) {
+              transform: scale(0.97);
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+              transition-duration: 80ms;
+            }
+          }
+
+          .drawer:is(:popover-open, .is-open) {
+            display: flex;
+            opacity: 1;
+
+            @starting-style {
+              opacity: 0;
+            }
+
+            @media (prefers-reduced-motion: no-preference) {
+              transform: scale(1);
+              transition-timing-function: linear(0, 0.48 18%, 1.04 42%, 0.99 68%, 1);
+
+              @starting-style {
+                transform: scale(0.97);
+              }
+            }
+          }
+
+          @supports not selector(:popover-open) {
+            .drawer:not(.is-open) {
+              display: none;
+            }
+          }
+
+          @supports (position-area: block-start) {
+            .drawer {
+              position-anchor: --meet-hud-pill;
+              position-area: block-start span-inline-end;
+              position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+              position-try-order: most-block-size;
+              inset: auto;
+              margin: 0;
+              margin-block: 10px;
+              max-block-size: min(520px, calc(100% - 20px));
+              block-size: min(520px, calc(100% - 20px));
+            }
+          }
+
+          @supports not (position-area: block-start) {
+            .drawer {
+              position: fixed;
+              inset: auto auto 132px 20px;
+              margin: 0;
+            }
+          }
+
+          .drawer-header {
+            display: flex;
+            align-items: safe center;
+            justify-content: space-between;
+            gap: 8px;
+            padding-block: 10px;
+            padding-inline: 14px;
+            background: var(--surface-subtle);
+            border-block-end: 1px solid var(--border-subtle);
+            font-weight: 600;
+            font-size: 13px;
+            user-select: none;
+          }
+
+          .drawer-tabs {
+            display: flex;
+            gap: 6px;
+            flex-shrink: 0;
+          }
+
+          .tab-btn {
+            background: transparent;
+            border: 0;
+            color: var(--text-secondary);
+            padding-block: 4px;
+            padding-inline: 8px;
+            border-radius: 12px;
+            font: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+            flex-shrink: 0;
+            transition: background-color 150ms ease, color 150ms ease;
+
+            &:hover {
+              color: var(--text-primary);
+              background: var(--surface-hover);
+            }
+
+            &.active {
+              background: rgb(255 255 255 / 0.12);
+              color: #ffffff;
+            }
+          }
+
+          .badge {
+            background: rgb(255 255 255 / 0.15);
+            padding-block: 1px;
+            padding-inline: 6px;
+            border-radius: 10px;
+            font-size: 10px;
+            font-variant-numeric: tabular-nums;
+          }
+
+          .drawer-header-actions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+          }
+
+          .version-badge {
+            font-size: 11px;
+            color: var(--text-secondary);
+            background: rgb(255 255 255 / 0.06);
+            border: 1px solid var(--border-subtle);
+            border-radius: 10px;
+            padding-block: 2px;
+            padding-inline: 7px;
+            font-weight: 500;
+            letter-spacing: 0.3px;
+            user-select: none;
+            font-variant-numeric: tabular-nums;
+          }
+
+          .hud-version-badge {
+            font-size: 10px;
+            padding-block: 1px;
+            padding-inline: 6px;
+          }
+
+          .sink-settings {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding-block: 10px;
+            padding-inline: 14px;
+            background: var(--accent-tint);
+            border-block-end: 1px solid var(--border-subtle);
+            font-size: 11px;
+
+            &.hidden {
+              display: none;
+            }
+          }
+
+          .sink-settings-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+          }
+
+          .sink-checkbox-label,
+          .select-all-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+            color: var(--text-body);
+            font-size: 11px;
+            font-weight: 500;
+          }
+
+          .sink-status-text {
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-secondary);
+
+            &.online {
+              color: var(--status-on-text);
+            }
+
+            &.offline {
+              color: var(--danger-text);
+            }
+          }
+
+          .sink-settings-fields {
+            display: flex;
+            gap: 6px;
+          }
+
+          .sink-input,
+          .history-search {
+            flex: 1 1 auto;
+            min-inline-size: 0;
+            box-sizing: border-box;
+            background: var(--surface-btn);
+            border: 1px solid var(--border-default);
+            border-radius: var(--radius-input);
+            padding-block: 5px;
+            padding-inline: 9px;
+            color: var(--text-primary);
+            font: inherit;
+            font-size: 11px;
+            transition: border-color 150ms ease, background-color 150ms ease;
+
+            &::placeholder {
+              color: var(--text-secondary);
+            }
+
+            &:focus {
+              border-color: var(--accent);
+            }
+          }
+
+          .history-search {
+            inline-size: 100%;
+            padding-block: 6px;
+            padding-inline: 10px;
+          }
+
+          .sink-settings-actions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+          }
+
+          .sink-note-path {
+            margin-inline-start: auto;
+            min-inline-size: 0;
+            color: var(--text-secondary);
+            font-size: 10px;
+            overflow: clip;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-inline-size: 200px;
+          }
+
+          .tab-panel {
+            display: flex;
+            flex-direction: column;
+            flex: 1 1 auto;
+            min-block-size: 0;
+            overflow: clip;
+          }
+
+          .live-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px 10px;
+            padding-block: 7px;
+            padding-inline: 14px;
+            background: rgb(255 255 255 / 0.02);
+            border-block-end: 1px solid rgb(255 255 255 / 0.08);
+          }
+
+          .self-identity-group,
+          .live-export-group {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            color: var(--text-secondary);
+            flex-shrink: 0;
+            white-space: nowrap;
+          }
+
+          .live-export-group {
+            gap: 5px;
+          }
+
+          .self-identity-btn {
+            color: var(--accent);
+            max-inline-size: 190px;
+            overflow: clip;
+            text-overflow: ellipsis;
+          }
+
+          .drawer-body {
+            flex: 1 1 auto;
+            min-block-size: 0;
+            overflow-y: auto;
+            scrollbar-gutter: stable;
+            overscroll-behavior: contain;
+            scrollbar-color: rgb(255 255 255 / 0.28) transparent;
+            padding-block: 12px;
+            padding-inline: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            font-size: 13px;
+            line-height: 1.45;
+          }
+
+          .entry-card {
+            background: var(--surface-subtle);
+            border: 1px solid rgb(255 255 255 / 0.06);
+            padding-block: 9px;
+            padding-inline: 12px;
+            border-radius: var(--radius-card);
+            corner-shape: squircle;
+            border-inline-start: 3px solid var(--accent);
+            transition: background-color 150ms ease;
+
+            &:hover {
+              background: rgb(255 255 255 / 0.07);
+            }
+          }
+
+          .entry-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-block-end: 5px;
+            font-size: 11px;
+            color: var(--text-secondary);
+            font-variant-numeric: tabular-nums;
+          }
+
+          .entry-speaker-group {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-inline-size: 0;
+          }
+
+          .entry-avatar {
+            display: block;
+            inline-size: 18px;
+            block-size: 18px;
+            aspect-ratio: 1;
+            border-radius: 50%;
+            object-fit: cover;
+            flex-shrink: 0;
+          }
+
+          .entry-speaker {
+            font-weight: 600;
+            color: var(--accent);
+          }
+
+          .entry-text {
+            color: var(--text-body);
+            overflow-wrap: anywhere;
+          }
+
+          .history-toolbar {
+            display: flex;
+            flex-direction: column;
+            padding-block: 8px;
+            padding-inline: 14px;
+            background: rgb(255 255 255 / 0.02);
+            border-block-end: 1px solid rgb(255 255 255 / 0.08);
+            gap: 8px;
+          }
+
+          .history-toolbar-controls {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+          }
+
+          .history-card {
+            background: var(--surface-subtle);
+            border: 1px solid rgb(255 255 255 / 0.08);
+            border-radius: var(--radius-card);
+            corner-shape: squircle;
+            padding-block: 10px;
+            padding-inline: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            transition: border-color 150ms ease, background-color 150ms ease;
+
+            &:hover {
+              border-color: rgb(255 255 255 / 0.16);
+              background: rgb(255 255 255 / 0.06);
+            }
+
+            &:has(.session-chk:checked) {
+              border-color: rgb(138 180 248 / 0.45);
+              background: var(--accent-tint);
+            }
+          }
+
+          .history-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 12px;
+            font-weight: 600;
+          }
+
+          .history-meta {
+            font-size: 11px;
+            color: var(--text-secondary);
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            font-variant-numeric: tabular-nums;
+          }
+
+          .history-preview {
+            font-size: 11px;
+            color: var(--text-preview);
+            background: rgb(0 0 0 / 0.25);
+            border-inline-start: 2px solid var(--accent);
+            padding-block: 5px;
+            padding-inline: 8px;
+            border-radius: 0 4px 4px 0;
+            overflow: clip;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            cursor: pointer;
+
+            &:hover {
+              color: #ffffff;
+              background: rgb(0 0 0 / 0.35);
+            }
+          }
+
+          .history-actions,
+          .inspect-bar-actions {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            flex-wrap: balance;
+            gap: 6px;
+          }
+
+          .history-actions {
+            margin-block-start: 4px;
+          }
+
+          .inspect-bar {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding-block: 10px;
+            padding-inline: 14px;
+            background: rgb(26 115 232 / 0.15);
+            border-block-end: 1px solid rgb(26 115 232 / 0.3);
+            font-size: 12px;
+          }
+
+          .inspect-bar-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+          }
+
+          .inspect-title {
+            font-weight: 600;
+            color: var(--accent);
+            min-inline-size: 0;
+            overflow: clip;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+
+          .empty-state {
+            text-align: center;
+            color: var(--text-secondary);
+            margin-block: auto;
+            padding-block: 40px;
+            padding-inline: 10px;
+          }
+
+          .toast-container {
+            background: transparent;
+            border: 0;
+            padding: 0;
+            overflow: visible;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            pointer-events: none;
+          }
+
+          .toast-container:not(:popover-open):not(:has(.hud-toast)) {
+            display: none;
+          }
+
+          @supports (position-area: block-start) {
+            .toast-container {
+              position-anchor: --meet-hud-pill;
+              position-area: block-start span-inline-end;
+              position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+              inset: auto;
+              margin: 0;
+              margin-block: 10px;
+            }
+          }
+
+          @supports not (position-area: block-start) {
+            .toast-container {
+              position: fixed;
+              inset: auto auto 134px 20px;
+              margin: 0;
+              z-index: 100001;
+            }
+          }
+
+          .hud-toast {
+            background: var(--accent-solid);
+            color: #ffffff;
+            padding-block: 7px;
+            padding-inline: 14px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 500;
+            box-shadow: var(--shadow-toast);
+            opacity: 1;
+            transition: opacity 220ms ease, transform 220ms ease;
+
+            @starting-style {
+              opacity: 0;
+            }
+
+            @media (prefers-reduced-motion: no-preference) {
+              @starting-style {
+                transform: translateY(6px);
+              }
+            }
+
+            &.is-leaving {
+              opacity: 0;
+
+              @media (prefers-reduced-motion: no-preference) {
+                transform: translateY(6px);
+              }
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+              transition-duration: 80ms;
+            }
+          }
         }
       `;
 
       const html = `
         <style>${css}</style>
         <div class="hud-pill">
+          <button id="hud-gripper" type="button" class="hud-gripper" aria-label="Drag transcript toolbar (arrow keys move, double-click resets position)" title="Drag to reposition toolbar (double-click to reset)">
+            <svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true">
+              <circle cx="3" cy="3" r="1.25"></circle>
+              <circle cx="7" cy="3" r="1.25"></circle>
+              <circle cx="3" cy="8" r="1.25"></circle>
+              <circle cx="7" cy="8" r="1.25"></circle>
+              <circle cx="3" cy="13" r="1.25"></circle>
+              <circle cx="7" cy="13" r="1.25"></circle>
+            </svg>
+          </button>
           <div id="status-dot" class="status-dot ${this._captionsActive ? '' : 'off'}" title="${this._captionsActive ? 'Captions ON' : 'Captions OFF'}"></div>
           <span id="entry-count" class="entry-count">${this._transcript.length} line${this._transcript.length === 1 ? '' : 's'}</span>
           <span class="version-badge hud-version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
-          <button id="btn-toggle-drawer" class="hud-btn" title="Open live transcript viewer">👁️ View</button>
-          <button id="btn-open-note" class="hud-btn" title="Open meeting note in Obsidian via meet-sink"><span id="sink-status-dot" class="sink-dot unknown"></span>📝 Note</button>
-          <button id="btn-copy-vtt" class="hud-btn primary" title="Copy WebVTT transcript for Anarlog import">📋 VTT</button>
-          <button id="btn-download-vtt" class="hud-btn" title="Download WebVTT file for Anarlog import">📥 VTT</button>
-          <button id="btn-copy-md" class="hud-btn" title="Copy Markdown formatted transcript">📋 MD</button>
-          <button id="btn-download-md" class="hud-btn" title="Download Markdown file">📥 MD</button>
-          <button id="btn-download-json" class="hud-btn" title="Download JSON file">📥 JSON</button>
+          <button id="btn-toggle-drawer" type="button" class="hud-btn" commandfor="drawer" command="toggle-popover" aria-controls="drawer" aria-expanded="false" title="Open live transcript viewer">👁️ View</button>
+          <button id="btn-open-note" type="button" class="hud-btn" title="Open meeting note in Obsidian via meet-sink"><span id="sink-status-dot" class="sink-dot unknown"></span>📝 Note</button>
+          <button id="btn-copy-vtt" type="button" class="hud-btn primary" title="Copy WebVTT transcript for Anarlog import">📋 VTT</button>
+          <button id="btn-download-vtt" type="button" class="hud-btn" title="Download WebVTT file for Anarlog import">📥 VTT</button>
+          <button id="btn-copy-md" type="button" class="hud-btn" title="Copy Markdown formatted transcript">📋 MD</button>
+          <button id="btn-download-md" type="button" class="hud-btn" title="Download Markdown file">📥 MD</button>
+          <button id="btn-download-json" type="button" class="hud-btn" title="Download JSON file">📥 JSON</button>
         </div>
 
-        <div id="drawer" class="drawer hidden">
+        <div id="drawer" class="drawer" popover="manual" role="region" aria-label="Meet transcript viewer">
           <div class="drawer-header">
-            <div class="drawer-tabs">
-              <button id="tab-live" class="tab-btn ${this._activeTab === 'live' ? 'active' : ''}">
+            <div class="drawer-tabs" role="tablist" aria-label="Transcript views">
+              <button id="tab-live" type="button" role="tab" aria-selected="${this._activeTab === 'live' ? 'true' : 'false'}" class="tab-btn ${this._activeTab === 'live' ? 'active' : ''}">
                 🔴 Live Call <span id="live-tab-badge" class="badge">${this._transcript.length}</span>
               </button>
-              <button id="tab-history" class="tab-btn ${this._activeTab === 'history' ? 'active' : ''}">
+              <button id="tab-history" type="button" role="tab" aria-selected="${this._activeTab === 'history' ? 'true' : 'false'}" class="tab-btn ${this._activeTab === 'history' ? 'active' : ''}">
                 📜 History <span id="history-tab-badge" class="badge">0</span>
               </button>
             </div>
             <div class="drawer-header-actions">
-              <button id="btn-toggle-sink-settings" class="hud-btn ${this._sinkSettingsOpen ? 'active' : ''}" style="padding: 3px 8px; font-size: 11px;" title="Configure local Obsidian meet-sink">⚙️ Sink</button>
+              <button id="btn-toggle-sink-settings" type="button" class="hud-btn compact ${this._sinkSettingsOpen ? 'active' : ''}" aria-controls="sink-settings-panel" aria-expanded="${this._sinkSettingsOpen ? 'true' : 'false'}" title="Configure local Obsidian meet-sink">⚙️ Sink</button>
               <span class="version-badge" title="Userscript version">v${SCRIPT_VERSION}</span>
-              <button id="btn-close-drawer" class="hud-btn" title="Close drawer">✕ Close</button>
+              <button id="btn-close-drawer" type="button" class="hud-btn" commandfor="drawer" command="hide-popover" title="Close drawer">✕ Close</button>
             </div>
           </div>
 
@@ -1615,56 +2115,56 @@
               <input type="password" id="input-sink-token" class="sink-input" placeholder="Auth token (optional)" aria-label="Auth Token" />
             </div>
             <div class="sink-settings-actions">
-              <button id="btn-sink-save" class="hud-btn primary" style="font-size: 11px; padding: 3px 9px;">Save</button>
-              <button id="btn-sink-sync-history" class="hud-btn" style="font-size: 11px; padding: 3px 9px;">🔄 Sync History</button>
+              <button id="btn-sink-save" type="button" class="hud-btn compact primary">Save</button>
+              <button id="btn-sink-sync-history" type="button" class="hud-btn compact">🔄 Sync History</button>
               <span id="sink-note-path" class="sink-note-path"></span>
             </div>
           </div>
 
-          <div id="history-view-container" style="display: ${this._activeTab === 'history' ? 'flex' : 'none'}; flex-direction: column; flex: 1; overflow: hidden;">
+          <div id="history-view-container" class="tab-panel" style="display: ${this._activeTab === 'history' ? 'flex' : 'none'};">
             <div class="history-toolbar">
-              <input type="text" id="history-search" class="history-search" placeholder="🔍 Filter past transcripts by code or title..." />
+              <input type="text" id="history-search" class="history-search" placeholder="🔍 Filter past transcripts by code or title..." aria-label="Filter past transcripts" />
               <div class="history-toolbar-controls">
-                <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer;">
+                <label class="select-all-label">
                   <input type="checkbox" id="chk-select-all" />
                   <span>Select All</span>
                 </label>
-                <button id="btn-delete-selected" class="hud-btn danger" disabled title="Delete selected sessions">🗑️ Delete (0)</button>
+                <button id="btn-delete-selected" type="button" class="hud-btn danger" disabled title="Delete selected sessions">🗑️ Delete (0)</button>
               </div>
             </div>
             <div id="history-body" class="drawer-body"></div>
           </div>
 
-          <div id="inspect-container" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
+          <div id="inspect-container" class="tab-panel" style="display: none;">
             <div class="inspect-bar">
               <div class="inspect-bar-header">
-                <button id="btn-inspect-back" class="hud-btn">← Back to History</button>
-                <span id="inspect-title" style="font-weight: 600; color: #8ab4f8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Past Session</span>
+                <button id="btn-inspect-back" type="button" class="hud-btn">← Back to History</button>
+                <span id="inspect-title" class="inspect-title">Past Session</span>
               </div>
               <div class="inspect-bar-actions">
-                <button id="btn-inspect-copy-vtt" class="hud-btn primary" title="Copy WebVTT for Anarlog import">📋 VTT</button>
-                <button id="btn-inspect-dl-vtt" class="hud-btn" title="Download WebVTT file for Anarlog">📥 VTT</button>
-                <button id="btn-inspect-copy" class="hud-btn" title="Copy Markdown transcript">📋 MD</button>
-                <button id="btn-inspect-dl" class="hud-btn" title="Download Markdown file">📥 MD</button>
-                <button id="btn-inspect-dl-json" class="hud-btn" title="Download JSON file">📥 JSON</button>
+                <button id="btn-inspect-copy-vtt" type="button" class="hud-btn primary" title="Copy WebVTT for Anarlog import">📋 VTT</button>
+                <button id="btn-inspect-dl-vtt" type="button" class="hud-btn" title="Download WebVTT file for Anarlog">📥 VTT</button>
+                <button id="btn-inspect-copy" type="button" class="hud-btn" title="Copy Markdown transcript">📋 MD</button>
+                <button id="btn-inspect-dl" type="button" class="hud-btn" title="Download Markdown file">📥 MD</button>
+                <button id="btn-inspect-dl-json" type="button" class="hud-btn" title="Download JSON file">📥 JSON</button>
               </div>
             </div>
             <div id="inspect-body" class="drawer-body"></div>
           </div>
 
-          <div id="live-body-container" style="display: ${this._activeTab === 'live' ? 'flex' : 'none'}; flex-direction: column; flex: 1; overflow: hidden;">
-            <div class="live-toolbar" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; padding: 7px 14px; background: rgba(255, 255, 255, 0.02); border-bottom: 1px solid rgba(255, 255, 255, 0.08);">
-              <div style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #9aa0a6; flex-shrink: 0; white-space: nowrap;">
+          <div id="live-body-container" class="tab-panel" style="display: ${this._activeTab === 'live' ? 'flex' : 'none'};">
+            <div class="live-toolbar">
+              <div class="self-identity-group">
                 <span>Speaking as:</span>
-                <button id="btn-self-identity" class="hud-btn" style="font-size: 11px; padding: 2px 8px; color: #8ab4f8; max-width: 190px; overflow: hidden; text-overflow: ellipsis;" title="Click to toggle Name/Email, right-click to enter custom name">${this._getDisplaySelfName()}</button>
+                <button id="btn-self-identity" type="button" class="hud-btn compact self-identity-btn" title="Click to toggle Name/Email, right-click to enter custom name">${this._getDisplaySelfName()}</button>
               </div>
-              <div style="display: flex; align-items: center; gap: 5px; flex-shrink: 0;">
-                <span style="font-size: 11px; color: #9aa0a6;">Export:</span>
-                <button id="btn-live-copy-vtt" class="hud-btn primary" style="font-size: 11px; padding: 3px 7px;" title="Copy WebVTT for Anarlog import">📋 VTT</button>
-                <button id="btn-live-dl-vtt" class="hud-btn" style="font-size: 11px; padding: 3px 7px;" title="Download WebVTT file for Anarlog">📥 VTT</button>
-                <button id="btn-live-copy-md" class="hud-btn" style="font-size: 11px; padding: 3px 7px;" title="Copy Markdown transcript">📋 MD</button>
-                <button id="btn-live-dl-md" class="hud-btn" style="font-size: 11px; padding: 3px 7px;" title="Download Markdown file">📥 MD</button>
-                <button id="btn-live-dl-json" class="hud-btn" style="font-size: 11px; padding: 3px 7px;" title="Download JSON file">📥 JSON</button>
+              <div class="live-export-group">
+                <span>Export:</span>
+                <button id="btn-live-copy-vtt" type="button" class="hud-btn compact primary" title="Copy WebVTT for Anarlog import">📋 VTT</button>
+                <button id="btn-live-dl-vtt" type="button" class="hud-btn compact" title="Download WebVTT file for Anarlog">📥 VTT</button>
+                <button id="btn-live-copy-md" type="button" class="hud-btn compact" title="Copy Markdown transcript">📋 MD</button>
+                <button id="btn-live-dl-md" type="button" class="hud-btn compact" title="Download Markdown file">📥 MD</button>
+                <button id="btn-live-dl-json" type="button" class="hud-btn compact" title="Download JSON file">📥 JSON</button>
               </div>
             </div>
             <div id="drawer-body" class="drawer-body">
@@ -1673,7 +2173,8 @@
           </div>
         </div>
 
-        <div id="toast-container"></div>
+        <div id="toast-container" class="toast-container" popover="manual" role="region" aria-label="Transcript notifications"></div>
+        <div id="sr-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       `;
 
       safeSetHTML(this.shadowRoot, html);
@@ -1683,24 +2184,127 @@
       const btnToggle = this.shadowRoot.getElementById('btn-toggle-drawer');
       const btnClose = this.shadowRoot.getElementById('btn-close-drawer');
       const drawer = this.shadowRoot.getElementById('drawer');
+      const gripper = this.shadowRoot.getElementById('hud-gripper');
+      const pill = this.shadowRoot.querySelector?.('.hud-pill');
 
-      const toggleDrawer = () => {
-        this._isDrawerOpen = !this._isDrawerOpen;
-        drawer.classList.toggle('hidden', !this._isDrawerOpen);
-        if (this._isDrawerOpen) {
-          this.syncSinkConfigInputs();
-          this.refreshHistory();
-          if (this._activeTab === 'live') {
-            this.syncDrawerEntries();
-          }
-        }
-      };
-
-      btnToggle?.addEventListener('click', toggleDrawer);
-      btnClose?.addEventListener('click', () => {
-        this._isDrawerOpen = false;
-        drawer.classList.add('hidden');
+      // Native Popover toggle synchronization
+      drawer?.addEventListener('toggle', (e) => {
+        const isOpen = e?.newState === 'open';
+        const restoreFocus = !isOpen && Boolean(this._restoreFocusOnDrawerClose);
+        this._restoreFocusOnDrawerClose = false;
+        this._syncDrawerOpenState(isOpen, { restoreFocus });
       });
+
+      // Return focus to trigger when closing via the inside close button
+      btnClose?.addEventListener('click', () => {
+        this._restoreFocusOnDrawerClose = true;
+      });
+
+      // Fallback toggle/close handlers when native Invoker Commands API is unavailable
+      if (!supportsNativeInvokerCommands()) {
+        btnToggle?.addEventListener('click', () => {
+          this.toggleDrawer();
+        });
+        btnClose?.addEventListener('click', () => {
+          this.closeDrawer({ restoreFocus: true });
+        });
+      }
+
+      // Allow Escape inside the manual popover drawer to close and return focus
+      drawer?.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.closeDrawer({ restoreFocus: true });
+        }
+      });
+
+      // Pointer & keyboard drag gripper for deconflicting HUD with Google Meet chrome
+      if (gripper) {
+        let dragState = null;
+
+        gripper.addEventListener('pointerdown', (e) => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          const rect = typeof pill?.getBoundingClientRect === 'function'
+            ? pill.getBoundingClientRect()
+            : (typeof this.getBoundingClientRect === 'function' ? this.getBoundingClientRect() : { left: 20, top: 80 });
+          dragState = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            originX: rect.left,
+            originY: rect.top,
+            moved: false
+          };
+          gripper.setPointerCapture?.(e.pointerId);
+          pill?.classList.add('is-dragging');
+        });
+
+        gripper.addEventListener('pointermove', (e) => {
+          if (!dragState || e.pointerId !== dragState.pointerId) return;
+          const dx = e.clientX - dragState.startX;
+          const dy = e.clientY - dragState.startY;
+          if (!dragState.moved && Math.hypot(dx, dy) >= 2) {
+            dragState.moved = true;
+          }
+          if (dragState.moved) {
+            this.setHudPosition(dragState.originX + dx, dragState.originY + dy, { persist: false });
+          }
+        });
+
+        const endDrag = (e) => {
+          if (!dragState || e.pointerId !== dragState.pointerId) return;
+          const didMove = dragState.moved;
+          dragState = null;
+          pill?.classList.remove('is-dragging');
+          if (typeof gripper.hasPointerCapture === 'function' && gripper.hasPointerCapture(e.pointerId)) {
+            gripper.releasePointerCapture?.(e.pointerId);
+          }
+          if (didMove && this._hudPosition) {
+            saveHudPosition(this._hudPosition);
+          }
+        };
+
+        gripper.addEventListener('pointerup', endDrag);
+        gripper.addEventListener('pointercancel', endDrag);
+
+        gripper.addEventListener('dblclick', () => {
+          this.resetHudPosition();
+          this.showToast('Toolbar position reset');
+        });
+
+        gripper.addEventListener('keydown', (e) => {
+          if (e.key === 'Home' || e.key === '0') {
+            e.preventDefault();
+            this.resetHudPosition();
+            this.showToast('Toolbar position reset');
+            return;
+          }
+          const step = e.shiftKey ? 64 : 24;
+          let dx = 0;
+          let dy = 0;
+          if (e.key === 'ArrowLeft') dx = -step;
+          else if (e.key === 'ArrowRight') dx = step;
+          else if (e.key === 'ArrowUp') dy = -step;
+          else if (e.key === 'ArrowDown') dy = step;
+          else return;
+
+          e.preventDefault();
+          const base = this._hudPosition || (() => {
+            const r = typeof pill?.getBoundingClientRect === 'function'
+              ? pill.getBoundingClientRect()
+              : { left: 20, top: 80 };
+            return { x: r.left, y: r.top };
+          })();
+          this.setHudPosition(base.x + dx, base.y + dy, { persist: true });
+        });
+      }
+
+      if (!this._resizeListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', () => {
+          this.clampHudPosition();
+        });
+        this._resizeListenerBound = true;
+      }
 
       // Open Obsidian note button
       this.shadowRoot.getElementById('btn-open-note')?.addEventListener('click', () => {
@@ -1714,6 +2318,7 @@
         this._sinkSettingsOpen = !this._sinkSettingsOpen;
         sinkPanel?.classList.toggle('hidden', !this._sinkSettingsOpen);
         btnToggleSink.classList.toggle('active', this._sinkSettingsOpen);
+        btnToggleSink.setAttribute('aria-expanded', String(this._sinkSettingsOpen));
         if (this._sinkSettingsOpen) {
           this.syncSinkConfigInputs();
         }
@@ -1860,8 +2465,12 @@
 
     switchTab(tab) {
       this._activeTab = tab;
-      this.shadowRoot.getElementById('tab-live')?.classList.toggle('active', tab === 'live');
-      this.shadowRoot.getElementById('tab-history')?.classList.toggle('active', tab === 'history');
+      const tabLive = this.shadowRoot.getElementById('tab-live');
+      const tabHistory = this.shadowRoot.getElementById('tab-history');
+      tabLive?.classList.toggle('active', tab === 'live');
+      tabHistory?.classList.toggle('active', tab === 'history');
+      tabLive?.setAttribute('aria-selected', String(tab === 'live'));
+      tabHistory?.setAttribute('aria-selected', String(tab === 'history'));
 
       const liveContainer = this.shadowRoot.getElementById('live-body-container');
       const historyContainer = this.shadowRoot.getElementById('history-view-container');
@@ -2299,6 +2908,9 @@
       host._selfIdentity = { name: '', email: '', avatar: '' };
       host._selfFormat = 'name';
       host._customSelfName = '';
+      host._hudPosition = null;
+      host._resizeListenerBound = false;
+      host._restoreFocusOnDrawerClose = false;
       host._sinkSettingsOpen = false;
       host._sinkState = {
         reachable: null,
@@ -3048,7 +3660,6 @@
     state.hudElement?.setMeetingState?.(state.pageMeetingState, isValidMeetingCode(state.meetingCode) ? state.meetingCode : '');
 
     if (state.transcript.length > 0) {
-      flushSessionSync();
       persistSessionNow();
     }
     if (wasInCall || state.sinkStarted) {
@@ -3126,7 +3737,6 @@
 
       if (state.sessionId && isValidMeetingCode(state.meetingCode)) {
         if (state.transcript.length > 0) {
-          flushSessionSync();
           await persistSessionNow();
         }
         if (state.inCall) {
@@ -3650,32 +4260,12 @@
   }
 
   // --- Flush on Page Hide / Unload ---
-  function flushSessionSync() {
-    if (!state.sessionId || !isValidMeetingCode(state.meetingCode)) return;
-    if (!state.transcript || state.transcript.length === 0) return;
-    const resolvedTitle = resolveMeetingTitle(state.meetingCode);
-    if (resolvedTitle) state.meetingTitle = resolvedTitle;
-    const sessionData = {
-      id: state.sessionId,
-      meetingCode: state.meetingCode,
-      title: getBestSessionTitle(state.meetingCode, state.meetingTitle),
-      startTime: state.sessionStartTime,
-      lastUpdated: Date.now(),
-      syncedUpdatedAt: state.syncedUpdatedAt || 0,
-      noteRelPath: state.noteRelPath || '',
-      utteranceCount: state.transcript.length,
-      utterances: state.transcript
-    };
-    MeetDB._saveFallback(sessionData);
-  }
-
   function handlePageUnload() {
     const now = Date.now();
     if (now - state.lastPageUnloadSentAt < 1000) return;
     state.lastPageUnloadSentAt = now;
 
     clearSinkLiveDebounce();
-    flushSessionSync();
     persistSessionNow();
 
     if (state.sessionId && isValidMeetingCode(state.meetingCode) && (state.sinkStarted || state.transcript.length > 0)) {
@@ -3695,6 +4285,7 @@
   // --- Main Initialization ---
   async function init() {
     state.pageMeetingState = getPageMeetingState();
+    await MeetDB.migrateLegacyStorage();
     await initSession();
     mountHUD();
     syncCallLifecycleState();
