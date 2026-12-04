@@ -150,16 +150,14 @@ Export format tailored specifically for direct upload into [Anarlog](file:///Use
 ```vtt
 WEBVTT
 
-Alice Smith
 00:00:01.000 --> 00:00:04.500
 <v Alice Smith>Let's look at the implementation plan and make sure the requirements are covered.</v>
 
-Bob Jones
 00:00:05.000 --> 00:00:09.200
 <v Bob Jones>Agreed, we can test the new pipeline against our benchmark datasets.</v>
 ```
 
-- **Speaker Attribution**: Speaker names are emitted both as cue identifiers (for Anarlog's `aspasia` parser `Token.speaker`) and within `<v Speaker>` voice tags.
+- **Speaker Attribution**: Speaker names are emitted within standard WebVTT `<v Speaker>` voice tags, natively parsed by Anarlog and modern media players.
 - **Timing Offsets**: Monotonic, non-overlapping `HH:MM:SS.mmm` offsets from session start.
 - **Instant Import**: Click `📋 VTT` to copy to clipboard, or `📥 VTT` to download a `.vtt` file ready for drag-and-drop into Anarlog.
 
@@ -294,11 +292,27 @@ Development follows a 4-stage cycle: **Capture $\rightarrow$ Write $\rightarrow$
   ```
 - Check for zero duplicates, zero boundary word stuttering, and verify that in-flight sentences mutate in-place without generating split lines.
 
+### 3. Automated Live Meet Verification & ScriptCat (`sctl`) Sync
+
+For repeatable end-to-end testing against a **real `https://meet.google.com` session** (using isolated synthetic WebAudio/canvas streams so physical camera/mic never activate) plus an ephemeral `meet-sink` vault:
+
+```bash
+# Run offline unit/E2E suite + lint
+npm run check
+
+# Run live Google Meet verification against signed-in Chrome CDP
+npm run test:live
+```
+
+See [Live Google Meet Verification & ScriptCat Deployment](./docs/live-verification.md) for prerequisites, `sctl` deployment commands, and troubleshooting.
+
 ---
 
 ## Fixtures
 
-Anonymized fixtures representing Google Meet's live caption structures are available in the [`fixtures/`](./fixtures/) folder:
+Anonymized fixtures representing Google Meet's live caption and pre-join structures are available in the [`fixtures/`](./fixtures/) folder:
 - [`fixtures/caption-region-sample.html`](./fixtures/caption-region-sample.html): Anonymized live caption DOM hierarchy.
+- [`fixtures/waiting-room-sample.html`](./fixtures/waiting-room-sample.html): Anonymized pre-join greenroom / Google Account DOM hierarchy.
 - [`fixtures/accessibility-tree-sample.json`](./fixtures/accessibility-tree-sample.json): Snapshot of the Meet accessibility tree and call controls.
 - [`fixtures/transcript-export-sample.json`](./fixtures/transcript-export-sample.json): Example of exported structured JSON data.
+- [`fixtures/transcript-export-sample.vtt`](./fixtures/transcript-export-sample.vtt): Example of exported WebVTT data.

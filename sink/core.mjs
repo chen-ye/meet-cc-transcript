@@ -85,7 +85,13 @@ export function cleanMeetingTitle(rawTitle, meetingCode = '') {
     !clean ||
     lower === 'google meet' ||
     lower === 'meet' ||
-    (codeLower && (lower === codeLower || lower === `google meet (${codeLower})`))
+    lower.split('ready to join?').join('').replace(/[.\s]+/g, '') === '' ||
+    lower.split('ready to join').join('').replace(/[.\s]+/g, '') === '' ||
+    (codeLower && (
+      lower === codeLower ||
+      lower === `google meet (${codeLower})` ||
+      lower.split(codeLower).join('').replace(/\s+/g, '') === ''
+    ))
   ) {
     return '';
   }

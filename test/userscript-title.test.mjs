@@ -25,6 +25,29 @@ function makeElement({ tagName = 'DIV', textContent = '', attributes = {} } = {}
   };
 }
 
+function makeCaptionBlock(speakerText, bodyText) {
+  return {
+    tagName: 'DIV',
+    nodeType: 1,
+    classList: { contains: () => false },
+    querySelector(sel) {
+      if (sel.includes('.KcIKyf')) {
+        return { textContent: speakerText };
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.ygicle')) {
+        return [{ textContent: bodyText }];
+      }
+      return [];
+    },
+    cloneNode() {
+      return { textContent: bodyText, querySelectorAll: () => [] };
+    }
+  };
+}
+
 function makeMockDoc({ title = '', bySelector = {} } = {}) {
   return {
     title,
@@ -352,7 +375,10 @@ test('isStaticMeetUiTitle rejects static Google Meet phrases and keeps real titl
     'Camera is off',
     'Camera is starting',
     'No one else is here',
-    'Waiting for host'
+    'Waiting for host',
+    'Ready to join?Ready to join?',
+    'Ready to join? Ready to join?',
+    'Meeting details'
   ];
 
   for (const phrase of staticTitles) {
@@ -373,6 +399,8 @@ test('cleanMeetingTitle strips Meet prefixes/suffixes and rejects bare code or a
   assert.equal(cleanMeetingTitle('Design Retrospective - Meet', 'abc-defg-hij'), 'Design Retrospective');
   assert.equal(cleanMeetingTitle('Meet - abc-defg-hij', 'abc-defg-hij'), '');
   assert.equal(cleanMeetingTitle('abc-defg-hij', 'abc-defg-hij'), '');
+  assert.equal(cleanMeetingTitle('abc-defg-hijabc-defg-hij', 'abc-defg-hij'), '');
+  assert.equal(cleanMeetingTitle('abc-defg-hij abc-defg-hij', 'abc-defg-hij'), '');
   assert.equal(cleanMeetingTitle('Google Meet', 'abc-defg-hij'), '');
   assert.equal(cleanMeetingTitle('Meet', 'abc-defg-hij'), '');
 });
@@ -562,7 +590,7 @@ test('formatSessionWebVTT and formatSessionMarkdown produce valid speaker-attrib
     lastUpdated: startTime + 10000,
     utterances: [
       {
-        speaker: 'Alex Rivers',
+        speaker: 'Alex <Rivers>',
         timestamp: '18:00:01',
         startMs: startTime + 1000,
         endMs: startTime + 4500,
@@ -570,23 +598,25 @@ test('formatSessionWebVTT and formatSessionMarkdown produce valid speaker-attrib
       },
       {
         speaker: 'Morgan Chen',
-        timestamp: '18:00:05',
-        startMs: startTime + 5000,
-        endMs: startTime + 8800,
+        timestamp: '18:00:04',
+        startMs: startTime + 4000,
+        endMs: startTime + 7000,
         text: 'Sounds great.'
       }
     ]
   };
 
   const vtt = formatSessionWebVTT(session);
-  assert.match(vtt, /^WEBVTT\n\nAlex Rivers\n00:00:01\.000 --> 00:00:04\.500\n<v Alex Rivers>Let's review the quarterly roadmap\.<\/v>/);
-  assert.match(vtt, /Morgan Chen\n00:00:05\.000 --> 00:00:08\.800\n<v Morgan Chen>Sounds great\.<\/v>/);
+  assert.match(vtt, /^WEBVTT\n\n00:00:01\.000 --> 00:00:04\.500\n<v Alex Rivers>Let's review the quarterly roadmap\.<\/v>/);
+  assert.doesNotMatch(vtt, /\nAlex Rivers\n00:00:01\.000/);
+  // Overlapping cue starts at prevEndMs + 50 (00:00:04.550) while preserving its 3000ms duration (00:00:07.550)
+  assert.match(vtt, /00:00:04\.550 --> 00:00:07\.550\n<v Morgan Chen>Sounds great\.<\/v>/);
 
   const md = formatSessionMarkdown(session);
   assert.match(md, /# Google Meet Transcript: Planning Sync \(abc-defg-hij\)/);
   assert.match(md, /\*\*Meeting Code:\*\* `abc-defg-hij`/);
   assert.match(md, /\*\*Recorded Utterances:\*\* 2/);
-  assert.match(md, /### \[18:00:01\] Alex Rivers/);
+  assert.match(md, /### \[18:00:01\] Alex <Rivers>/);
 });
 
 test('fallback HUD mounting works when customElements is null and unsafeWindow.trustedTypes is active', async (t) => {
@@ -744,4 +774,202 @@ test('MeetDB history backfill syncs unsynced sessions and advances syncedUpdated
   const updatedStored = JSON.parse(harness.localMap.get(`meet_session_${oldSessionId}`));
   assert.equal(updatedStored.syncedUpdatedAt, 1794500600000);
   assert.equal(updatedStored.noteRelPath, 'Meetings/2026-11-12 Test.md');
+});
+
+test('getMeetingCode and getPageMeetingState resolve route variants and 4-state lifecycle', () => {
+  const { getMeetingCode, getPageMeetingState } = exportsObj;
+  assert.equal(getMeetingCode('/u/0/abc-defg-hij'), 'abc-defg-hij');
+  assert.equal(getMeetingCode('/lookup/design-sync'), 'design-sync');
+  assert.equal(getMeetingCode('/landing'), 'landing');
+
+  const homeDoc = makeMockDoc();
+  assert.equal(getPageMeetingState(homeDoc, 'landing'), 'home');
+
+  const waitingDoc = makeMockDoc({
+    bySelector: {
+      h1: [makeElement({ textContent: 'Ready to join?' })],
+      'button, [role="button"]': [makeElement({ textContent: 'Join now' })]
+    }
+  });
+  assert.equal(getPageMeetingState(waitingDoc, 'abc-defg-hij'), 'waiting_room');
+
+  const inCallDoc = makeMockDoc({
+    bySelector: {
+      '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]': [
+        makeElement({ tagName: 'BUTTON', attributes: { 'aria-label': 'Leave call' } })
+      ]
+    }
+  });
+  assert.equal(getPageMeetingState(inCallDoc, 'abc-defg-hij'), 'in_meeting');
+
+  const postCallDoc = makeMockDoc({
+    bySelector: {
+      'h1, [role="heading"]': [makeElement({ textContent: 'You left the meeting' })],
+      'button, [role="button"]': [makeElement({ textContent: 'Rejoin' })]
+    }
+  });
+  assert.equal(getPageMeetingState(postCallDoc, 'abc-defg-hij'), 'left_meeting');
+});
+
+test('HUD status labels, self-identity detection, and toggle-self-format work across lifecycle transitions', async (t) => {
+  const requests = [];
+  const harness = createSandboxHarness({
+    pathname: '/landing',
+    title: 'Google Meet',
+    requests,
+    localStorageSeed: {
+      meet_sink_config_v1: JSON.stringify({
+        enabled: true,
+        url: 'http://127.0.0.1:27182',
+        authToken: ''
+      })
+    }
+  });
+  t.after(() => harness.cleanup());
+
+  await new Promise((r) => setTimeout(r, 20));
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  const countEl = panel.shadowRoot.getElementById('entry-count');
+  const selfBtn = panel.shadowRoot.getElementById('btn-self-identity');
+
+  assert.equal(countEl.textContent, 'Idle (no call)');
+  assert.equal(selfBtn.textContent, 'You');
+
+  // Move to waiting room with Google Account badge present
+  harness.mockWindow.location.pathname = '/abc-defg-hij';
+  harness.mockDocument.title = 'Meet - abc-defg-hij';
+  harness.bySelector.set('[aria-label*="Google Account" i]', [
+    makeElement({
+      tagName: 'BUTTON',
+      attributes: { 'aria-label': 'Google Account: Alex Rivera (alex@example.com)' }
+    })
+  ]);
+  await harness.tickInterval();
+
+  assert.equal(countEl.textContent, 'Waiting room');
+  assert.equal(selfBtn.textContent, 'Alex Rivera');
+
+  // Toggle name <-> email
+  selfBtn.dispatchEvent({ type: 'click' });
+  assert.equal(selfBtn.textContent, 'alex@example.com');
+  assert.equal(harness.localMap.get('meet_self_format'), 'email');
+
+  selfBtn.dispatchEvent({ type: 'click' });
+  assert.equal(selfBtn.textContent, 'Alex Rivera');
+  assert.equal(harness.localMap.get('meet_self_format'), 'name');
+
+  // Join call -> status switches to line count
+  harness.bySelector.set(
+    '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]',
+    [makeElement({ tagName: 'BUTTON', attributes: { 'aria-label': 'Leave call' } })]
+  );
+  await harness.tickInterval();
+  assert.equal(countEl.textContent, '0 lines');
+
+  // Leave call to post-call screen -> status switches to Call ended
+  harness.bySelector.delete(
+    '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]'
+  );
+  harness.bySelector.set('h1, [role="heading"]', [makeElement({ textContent: 'You left the meeting' })]);
+  await harness.tickInterval();
+  assert.equal(countEl.textContent, 'Call ended');
+});
+
+test('self-identity attribution normalizes "You" in live captions, VTT exports, and meet-sink payloads', async (t) => {
+  const requests = [];
+  const captionBlocks = [];
+  let observerCb = null;
+
+  const captionRegion = {
+    tagName: 'DIV',
+    nodeType: 1,
+    children: captionBlocks
+  };
+
+  const harness = createSandboxHarness({
+    pathname: '/abc-defg-hij',
+    title: 'Meet - abc-defg-hij',
+    requests,
+    localStorageSeed: {
+      meet_sink_config_v1: JSON.stringify({
+        enabled: true,
+        url: 'http://127.0.0.1:27182',
+        authToken: ''
+      })
+    }
+  });
+  t.after(() => harness.cleanup());
+
+  // Provide Node and MutationObserver on sandbox before triggering call entry
+  harness.sandbox.Node = { ELEMENT_NODE: 1 };
+  harness.sandbox.MutationObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe(target) {
+      if (target === captionRegion) observerCb = this._cb;
+    }
+    disconnect() {}
+  };
+
+  harness.bySelector.set('[aria-label*="Google Account" i]', [
+    makeElement({
+      tagName: 'BUTTON',
+      attributes: { 'aria-label': 'Google Account: Alex Rivera (alex@example.com)' }
+    })
+  ]);
+  harness.bySelector.set(
+    '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]',
+    [makeElement({ tagName: 'BUTTON', attributes: { 'aria-label': 'Leave call' } })]
+  );
+  harness.bySelector.set('[role="region"][aria-label*="caption" i]', [captionRegion]);
+
+  await harness.tickInterval();
+  assert.ok(observerCb, 'expected caption MutationObserver to attach');
+
+  // Simulate speaking as "You"
+  captionBlocks.push(makeCaptionBlock('You', 'Testing self speaker attribution in Meet.'));
+  observerCb();
+
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  assert.equal(panel._transcript.length, 1);
+  assert.equal(panel._transcript[0].speaker, 'Alex Rivera');
+
+  // Toggle to email -> retroactively updates existing transcript line
+  panel.shadowRoot.getElementById('btn-self-identity').dispatchEvent({ type: 'click' });
+  assert.equal(panel._transcript[0].speaker, 'alex@example.com');
+
+  // Flush sink debounce (2s) -> verify meet-sink receives normalized speaker
+  await new Promise((r) => setTimeout(r, 2200));
+  const lastPut = requests.filter((r) => r.method === 'PUT').pop();
+  assert.ok(lastPut, 'expected PUT to meet-sink');
+  assert.equal(lastPut.body.utterances[0].speaker, 'alex@example.com');
+});
+
+test('email-only Google Account aria-label keeps name empty until (You) badge hydrates display name', async (t) => {
+  const harness = createSandboxHarness({
+    pathname: '/abc-defg-hij',
+    title: 'Meet - abc-defg-hij'
+  });
+  t.after(() => harness.cleanup());
+
+  harness.bySelector.set('[aria-label*="Google Account" i]', [
+    makeElement({
+      tagName: 'BUTTON',
+      attributes: { 'aria-label': 'Google Account: alex@example.com' }
+    })
+  ]);
+
+  await harness.tickInterval();
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  const selfBtn = panel.shadowRoot.getElementById('btn-self-identity');
+  assert.equal(selfBtn.textContent, 'alex@example.com');
+
+  // Once in-call video tile with (You) appears, detectSelfIdentity upgrades display name
+  harness.bySelector.set('[aria-label*="(You)" i], [aria-label*=" (You)"]', [
+    makeElement({
+      tagName: 'DIV',
+      attributes: { 'aria-label': 'Alex Rivera (You)' }
+    })
+  ]);
+  await harness.tickInterval();
+  assert.equal(selfBtn.textContent, 'Alex Rivera');
 });

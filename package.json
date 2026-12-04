@@ -18,6 +18,7 @@
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "test": "node --test test/*.test.mjs",
+    "test:live": "node scripts/verify-live-meet.mjs",
     "check": "node --check meet-transcript.user.js && oxlint && node --test test/*.test.mjs"
   },
   "repository": {
