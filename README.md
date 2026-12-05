@@ -4,6 +4,64 @@ Zero-dependency Google Meet live caption recorder, local Obsidian Markdown sink 
 
 ---
 
+## Architecture
+
+```mermaid
+flowchart TB
+  userscript["meet-transcript.user.js (Shadow DOM HUD, IndexedDB)"]
+  sink["sink/ — meet-sink (127.0.0.1:27182)"]
+  vault["Obsidian Vault (Note.md, _artifacts/*, Meetings.base)"]
+  plugin["packages/meeting-obsidian (In-note UI & modals)"]
+  acp["BYO ACP Agent (read-only)"]
+
+  subgraph enrich["packages/meeting-enrich (5-stage CLI DAG)"]
+    direction LR
+    cal["meeting-calendar"] --> gloss["meeting-glossary"] --> mins["meeting-minutes"] --> link["meeting-link"] --> sum["meeting-summarize"]
+  end
+
+  userscript -- "PUT /v1/sessions/:id" --> sink
+  sink -- "writes notes & transcripts" --> vault
+  sink -- "onSessionEndCommand / run-hook" --> enrich
+  link -. "read-only ACP" .-> acp
+  sum -- "writes -summary.md & .enrich/" --> vault
+  plugin -- "GET/POST /v1/*" --> sink
+  vault -- "renders note, links & base" --> plugin
+```
+
+1. **Stage 1 — Capture ([meet-transcript.user.js](./meet-transcript.user.js))**: Zero-dependency browser userscript using Shadow DOM, `TrustedTypes`, WAI-ARIA caption observers, and `MeetTranscriptDB` (IndexedDB) to capture speaker-attributed transcripts in Google Meet.
+2. **Stage 2 — Obsidian Sink ([sink/cli.mjs](./sink/cli.mjs))**: Zero-dependency localhost HTTP daemon (`127.0.0.1:27182`) and native background service (`launchd` / `systemd --user`) that creates human notes once, streams transcript artifacts atomically, and schedules post-call hooks.
+3. **Stage 3 — Modular Enrichment & UI ([packages/meeting-enrich](./packages/meeting-enrich/package.json) & [packages/meeting-obsidian](./packages/meeting-obsidian/package.json))**: 5-stage schema-validated CLI DAG (`calendar -> glossary -> minutes -> link -> summarize`) with local/Apple/cloud LLMs, read-only ACP link discovery, SHA-256 edit guards, and an Obsidian plugin. See [docs/architecture.md](./docs/architecture.md) for the data ownership matrix and security boundaries.
+
+---
+
+## Surfaces
+
+### Google Meet HUD
+
+![Google Meet live call with the encapsulated Shadow DOM transcript HUD showing speaker-attributed captions, sink connection status, and export controls](./docs/assets/surface-meet-hud.png)
+
+In-call Shadow DOM HUD (`<meet-transcript-panel-v5>`) showing live speaker-attributed captions, `meet-sink` connection status, active note path, and one-click `Note`, `VTT`, `MD`, and `JSON` exports.
+
+### Obsidian Note & Summary
+
+![Obsidian meeting note in Live Preview showing frontmatter properties, human Notes section, in-note enrichment controls, and transcluded Summary with utterance citations](./docs/assets/surface-obsidian-note.png)
+
+Conflict-free meeting note with human `Notes`, the in-note `meeting-enrich` control strip (`Re-summarize`, `Re-link + Summarize`, `Rebuild All`), and transcluded `Summary` with `^u###` utterance citations.
+
+### Link Trace Modal
+
+![Obsidian Link Trace modal displaying ACP agent telemetry, verified cross-corpus links with evidence quotes, possible related meetings, and discovery cues](./docs/assets/surface-links-modal.png)
+
+Read-only ACP link discovery trace inspecting verified cross-corpus links (`obsidian` / `jira`), quoted evidence, `^u###` anchor tags, discovery cues, and step/tool metrics.
+
+### `Meetings.base`, Options & Teach Term
+
+![Split Obsidian workspace showing the Meetings.base table view on the left and the expanded Options drawer and Teach Glossary Term modal on the right](./docs/assets/surface-meetings-base.png)
+
+Native `Meetings.base` table view alongside the per-session `Options` drawer (`preset`, `chatter`, model overrides, custom instructions) and the `+ Teach Term` glossary modal.
+
+---
+
 ## Core Workflows
 
 ### 1. Live Google Meet -> Obsidian
@@ -65,34 +123,6 @@ meeting-enrich run --session <session-id> --vault-dir "~/Documents/Obsidian"
   meet-sink transcript backfill-ids
   ```
 - **Offline userscript sync**: Recordings captured while `meet-sink` was stopped remain in `MeetTranscriptDB` and automatically backfill once `meet-sink` becomes reachable (`syncedUpdatedAt` cursor).
-
----
-
-## How It Fits Together
-
-```
-┌───────────────────────────┐      GM_xmlhttpRequest       ┌─────────────────────────────────┐
-│  1. Capture (Browser)     │ ───────────────────────────> │  2. Obsidian Sink (127.0.0.1)   │
-│  meet-transcript.user.js  │   PUT /v1/sessions/:id       │  meet-sink (zero-dep Node)      │
-│  • Shadow DOM HUD         │   (live + 30s heartbeat)     │  • Meetings/<Note>.md (human)   │
-│  • MeetTranscriptDB       │                              │  • _artifacts/*-transcript.*    │
-└───────────────────────────┘                              │  • _artifacts/.state.json       │
-                                                           └───────────────┬─────────────────┘
-                                                                           │
-                       onSessionEndCommand / POST /run-hook                │
-                                                                           ▼
-┌──────────────────────────────────────────┐               ┌─────────────────────────────────┐
-│  Obsidian In-Note UI                     │  GET/POST     │  3. Modular Enrichment          │
-│  packages/meeting-obsidian               │ <───────────> │  packages/meeting-enrich        │
-│  • Live Preview + Reading View strip     │   meet-sink   │  calendar -> glossary ->        │
-│  • Teach Term / Link Trace / Diff modals │   HTTP API    │  minutes -> link -> summarize   │
-│  • Meetings.base table view              │               │  • _artifacts/* & .enrich/      │
-└──────────────────────────────────────────┘               └─────────────────────────────────┘
-```
-
-1. **Stage 1 — Capture ([meet-transcript.user.js](./meet-transcript.user.js))**: A zero-dependency userscript using Shadow DOM, `TrustedTypes`, WAI-ARIA caption observers, and IndexedDB to capture clean speaker-attributed transcripts inside Google Meet.
-2. **Stage 2 — Obsidian Sink ([sink/cli.mjs](./sink/cli.mjs))**: A zero-dependency localhost HTTP daemon and native service (`launchd` / `systemd --user`) that writes human notes once, streams transcript artifacts atomically, and schedules post-call hooks.
-3. **Stage 3 — Modular Enrichment ([packages/meeting-enrich](./packages/meeting-enrich/package.json) & [packages/meeting-obsidian](./packages/meeting-obsidian/package.json))**: A 5-stage schema-validated enrichment DAG supporting local OpenAI-compatible servers, Apple `FoundationModels`, cloud LLM providers, BYO read-only ACP agents, and in-note Obsidian controls.
 
 ---
 
