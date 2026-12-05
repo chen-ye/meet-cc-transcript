@@ -218,6 +218,13 @@ test('Zod v4 schemas validate canonical v1 payloads and reject missing nullable 
   );
 });
 
+function formatHmsLocal(ms) {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+}
+
 test('normalizeTranscriptInput accepts meet-sink, userscript export, bare utterances, and stdin', async () => {
   const meetSink = normalizeTranscriptInput({
     sessionId: 'abc-defg-hij_1788990000000',
@@ -265,6 +272,38 @@ test('normalizeTranscriptInput accepts meet-sink, userscript export, bare uttera
     () => normalizeTranscriptInput({ utterances: [{ speaker: 'Alex' }] }),
     /missing string "text"/i,
   );
+
+  // Timestamp drift repair: when endMs - startMs > 15_000 and timestamp tracks endMs, normalize to startMs
+  const driftStartMs = 1788990000000;
+  const driftEndMs = driftStartMs + 25_000;
+  const drifted = normalizeTranscriptInput({
+    utterances: [
+      {
+        speaker: 'Alex Rivera',
+        startMs: driftStartMs,
+        endMs: driftEndMs,
+        timestamp: formatHmsLocal(driftEndMs),
+        text: 'Long multi-sentence turn.',
+      },
+      {
+        speaker: 'Sam Lee',
+        startMs: driftStartMs,
+        endMs: driftStartMs + 4_000,
+        timestamp: formatHmsLocal(driftStartMs + 4_000),
+        text: 'Short turn under 15s stays untouched.',
+      },
+      {
+        speaker: 'Jordan Lee',
+        startMs: driftStartMs,
+        endMs: driftEndMs,
+        timestamp: '14:50:00',
+        text: 'Synthetic non-endMs timestamp stays intact.',
+      },
+    ],
+  });
+  assert.equal(drifted.utterances[0].timestamp, formatHmsLocal(driftStartMs));
+  assert.equal(drifted.utterances[1].timestamp, formatHmsLocal(driftStartMs + 4_000));
+  assert.equal(drifted.utterances[2].timestamp, '14:50:00');
 });
 
 test('formatUtteranceCitation formats vault-relative sub-vault wikilinks and standalone citations', () => {

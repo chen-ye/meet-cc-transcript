@@ -1252,6 +1252,7 @@ test('buildDiscoveryPrompt includes calendar/notes/unclearSpans and lists explic
   assert.match(prompt, /`read`, `glob`, and `grep`/);
   assert.match(prompt, /submit_links/);
   assert.match(prompt, /meeting_link_output_submit_links/);
+  assert.match(prompt, /<= 12/);
   assert.match(prompt, /jira show/);
   assert.match(prompt, /jira search/);
   assert.match(prompt, /NEVER use shell `for` loops/);

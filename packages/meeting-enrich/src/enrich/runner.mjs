@@ -23,6 +23,7 @@ import {
   extractUserNotes,
   generateMeetingSummary,
   hasMinutesLinkInNote,
+  normalizeSummarizePreset,
   promoteCandidateSummary,
 } from '../summarize/index.mjs';
 import { readFileIfExists, sha256Hex } from '../summarize/revision.mjs';
@@ -204,11 +205,12 @@ export async function runSessionEnrich({
       ? allowOverwriteEdited
       : meetEnv.allowOverwriteEdited;
 
-  const effectivePreset =
+  const effectivePreset = normalizeSummarizePreset(
     (typeof preset === 'string' && preset.trim()) ||
-    meetEnv.preset ||
-    config.summarize?.preset ||
-    'auto';
+      meetEnv.preset ||
+      config.summarize?.preset ||
+      'auto',
+  );
   const effectiveInstructions =
     (typeof instructions === 'string' && instructions.trim()) ||
     meetEnv.instructions ||
@@ -711,6 +713,7 @@ export async function runSessionEnrich({
           modelSpec: effectiveMinutesModel,
           registry,
           chatter: effectiveChatter,
+          preset: effectivePreset,
           citationStyle: paths.obsidianRoot ? 'obsidian' : 'standalone',
           obsidianRoot: paths.obsidianRoot,
           artifactsDir: paths.artifactsDir,

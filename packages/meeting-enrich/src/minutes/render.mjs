@@ -12,6 +12,8 @@ function stripMdExt(filePath) {
   return posix.endsWith('.md') ? posix.slice(0, -3) : posix;
 }
 
+const OWNER_MODALITIES = new Set(['action', 'proposal', 'decision']);
+
 function formatItemLine(item, citationOpts, utteranceById) {
   const citations = (item.utteranceIds || [])
     .map((id) => {
@@ -24,7 +26,7 @@ function formatItemLine(item, citationOpts, utteranceById) {
   const speakerPrefix = item.speaker ? `**${item.speaker}:** ` : '';
 
   const metaParts = [];
-  if (item.owner) {
+  if (item.owner && OWNER_MODALITIES.has(item.modality)) {
     metaParts.push(`Owner: ${item.owner}`);
   }
   if (item.dueText) {

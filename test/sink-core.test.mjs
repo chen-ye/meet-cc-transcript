@@ -18,6 +18,7 @@ import {
   SUMMARY_NO_HOOK,
   SinkEngine,
   cleanMeetingTitle,
+  formatLocalHms,
   sanitizeTitleForFilename,
   sha256Hex,
 } from '../sink/core.mjs';
@@ -993,5 +994,48 @@ describe('sink/core SinkEngine 3-file contract and lifecycle', () => {
 
     runResolvers[1]();
     await engine.waitForHooks();
+  });
+
+  it('repairs drifted endMs utterance timestamps back to startMs while preserving synthetic timestamps', async () => {
+    const engine = makeEngine();
+    const sid = 'drift-fix_1762984812000';
+    const uStart = fakeNow + 5000;
+    const uEnd = uStart + 30_000;
+
+    const summary = await engine.upsertSession(sid, {
+      meetingCode: 'drift-fix',
+      title: 'Drift Repair Sync',
+      startTime: fakeNow,
+      lifecycle: 'live',
+      utterances: [
+        {
+          speaker: 'Alex Rivera',
+          startMs: uStart,
+          endMs: uEnd,
+          timestamp: formatLocalHms(uEnd),
+          text: 'Drifted timestamp utterance.',
+        },
+        {
+          speaker: 'Sam Lee',
+          startMs: uStart,
+          endMs: uEnd,
+          timestamp: '14:00:13',
+          text: 'Synthetic timestamp preserved.',
+        },
+      ],
+    });
+
+    const transcriptJson = JSON.parse(
+      await fsp.readFile(
+        path.join(vaultDir, 'Meetings', '_artifacts', `${sid}-transcript.json`),
+        'utf8',
+      ),
+    );
+    assert.equal(transcriptJson.utterances[0].timestamp, formatLocalHms(uStart));
+    assert.equal(transcriptJson.utterances[1].timestamp, '14:00:13');
+
+    const transcriptMd = await fsp.readFile(path.join(vaultDir, summary.transcriptRelPath), 'utf8');
+    assert.ok(transcriptMd.includes(`**[${formatLocalHms(uStart)}] Alex Rivera:** Drifted timestamp utterance.`));
+    assert.ok(transcriptMd.includes('**[14:00:13] Sam Lee:** Synthetic timestamp preserved.'));
   });
 });

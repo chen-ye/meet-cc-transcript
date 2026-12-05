@@ -25,6 +25,60 @@ export function computeUtterancesSha256(utterances) {
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
+function parseHmsSeconds(hms) {
+  const m = /^(\d{2}):(\d{2}):(\d{2})$/.exec(hms);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const min = Number(m[2]);
+  const ss = Number(m[3]);
+  if (hh > 23 || min > 59 || ss > 59) return null;
+  return hh * 3600 + min * 60 + ss;
+}
+
+function circularSecondsDiff(a, b) {
+  const diff = Math.abs(a - b);
+  return Math.min(diff, 86400 - diff);
+}
+
+function resolveUtteranceTimestamp(rawTimestamp, startMs, endMs) {
+  const timestamp = typeof rawTimestamp === 'string' ? rawTimestamp.trim() : '';
+  const hasFiniteStart = typeof startMs === 'number' && Number.isFinite(startMs);
+  const hasPositiveIntStart = Number.isInteger(startMs) && startMs > 0;
+
+  if (!timestamp) {
+    return hasFiniteStart ? formatLocalHms(startMs) : '00:00:00';
+  }
+
+  if (
+    hasPositiveIntStart &&
+    typeof endMs === 'number' &&
+    Number.isFinite(endMs) &&
+    endMs - startMs > 15_000
+  ) {
+    const startHms = formatLocalHms(startMs);
+    const endHms = formatLocalHms(endMs);
+    if (timestamp !== startHms) {
+      if (timestamp === endHms) {
+        return startHms;
+      }
+      const tsSec = parseHmsSeconds(timestamp);
+      const startSec = parseHmsSeconds(startHms);
+      const endSec = parseHmsSeconds(endHms);
+      if (
+        tsSec !== null &&
+        startSec !== null &&
+        endSec !== null &&
+        circularSecondsDiff(tsSec, endSec) <= 2 &&
+        circularSecondsDiff(tsSec, startSec) > 2
+      ) {
+        return startHms;
+      }
+    }
+  }
+
+  return timestamp;
+}
+
 function parseTimestampMs(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim()) {
@@ -98,13 +152,7 @@ export function normalizeTranscriptInput(
       typeof raw.endMs === 'number' && Number.isFinite(raw.endMs) ? raw.endMs : null;
     const speaker =
       typeof raw.speaker === 'string' && raw.speaker.trim() ? raw.speaker.trim() : 'Speaker';
-    let timestamp = typeof raw.timestamp === 'string' ? raw.timestamp.trim() : '';
-    if (!timestamp && startMs !== null) {
-      timestamp = formatLocalHms(startMs);
-    }
-    if (!timestamp) {
-      timestamp = '00:00:00';
-    }
+    const timestamp = resolveUtteranceTimestamp(raw.timestamp, startMs, endMs);
 
     return {
       index: i,

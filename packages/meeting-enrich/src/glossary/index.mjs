@@ -17,7 +17,15 @@ import {
   resolveConfusionPairsPath,
   writeFileAtomic,
 } from './loaders.mjs';
-import { expandTermVariants, textToArpabet } from './phonetics.mjs';
+import {
+  COMMON_ENGLISH_WORDS,
+  expandInitialism,
+  expandTermVariants,
+  isCommonEnglishWord,
+  isStandardEnglishWord,
+  splitCompoundSegments,
+  textToArpabet,
+} from './phonetics.mjs';
 import {
   computeIdfMap,
   cosineSimilarity,
@@ -30,10 +38,47 @@ import {
 export * from './phonetics.mjs';
 export * from './vector.mjs';
 export * from './loaders.mjs';
+export * from './hints.mjs';
 
 export const DEFAULT_MAX_MATCHES = 40;
-export const DEFAULT_SIMILARITY_THRESHOLD = 0.8;
+export const DEFAULT_MIN_PHONETIC_SCORE = 0.88;
+export const DEFAULT_SINGLE_TOKEN_PHONETIC_SCORE = 0.9;
+export const DEFAULT_SIMILARITY_THRESHOLD = DEFAULT_MIN_PHONETIC_SCORE;
+export const DEFAULT_EXACT_RESERVED_SLOTS = 12;
 export const DEFAULT_TOP_K = 15;
+
+const COMMON_KNOWN_ACRONYMS = new Set([
+  'AI',
+  'API',
+  'C2',
+  'CD',
+  'CI',
+  'CLI',
+  'CPU',
+  'CSV',
+  'DB',
+  'GPU',
+  'ID',
+  'IO',
+  'IP',
+  'JS',
+  'JSON',
+  'LLM',
+  'ML',
+  'OS',
+  'PDF',
+  'PR',
+  'RX',
+  'SDK',
+  'SQL',
+  'TS',
+  'TX',
+  'UI',
+  'URL',
+  'UX',
+  'VM',
+  'XML',
+]);
 
 const MATCH_SOURCE_PRIORITY = Object.freeze({
   'confusion-pair': 4,
@@ -42,127 +87,93 @@ const MATCH_SOURCE_PRIORITY = Object.freeze({
   phonetic: 1,
 });
 
-const STOPWORDS_1W = new Set([
-  'a',
-  'an',
-  'the',
-  'and',
-  'or',
-  'but',
-  'if',
-  'of',
-  'in',
-  'on',
-  'at',
-  'to',
-  'for',
-  'by',
-  'with',
-  'from',
-  'as',
-  'is',
-  'are',
-  'was',
-  'were',
-  'be',
-  'been',
-  'being',
-  'have',
-  'has',
-  'had',
-  'do',
-  'does',
-  'did',
-  'will',
-  'would',
-  'could',
-  'should',
-  'may',
-  'might',
-  'must',
-  'can',
-  'it',
-  'its',
-  'this',
-  'that',
-  'these',
-  'those',
-  'i',
-  'me',
-  'my',
-  'we',
-  'us',
-  'our',
-  'you',
-  'your',
-  'he',
-  'him',
-  'his',
-  'she',
-  'her',
-  'they',
-  'them',
-  'their',
-  'so',
-  'no',
-  'not',
-  'yes',
-  'ok',
-  'okay',
-  'uh',
-  'um',
-  'oh',
-  'ah',
-  'well',
-  'like',
-  'just',
-  'very',
-  'too',
-  'also',
-  'here',
-  'there',
-  'now',
-  'then',
-  'when',
-  'where',
-  'why',
-  'how',
-  'who',
-  'what',
-  'which',
-  'all',
-  'any',
-  'some',
-  'more',
-  'most',
-  'much',
-  'many',
+const EXPLICIT_LETTER_HOMOPHONES = new Set([
+  'ay',
+  'ayy',
+  'ey',
+  'eh',
+  'bee',
+  'bea',
+  'see',
+  'sea',
+  'cee',
+  'dee',
+  'ee',
+  'eff',
+  'ef',
+  'gee',
+  'jee',
+  'aitch',
+  'eye',
+  'aye',
+  'jay',
+  'kay',
+  'ell',
+  'el',
+  'em',
+  'en',
+  'owe',
+  'pee',
+  'pea',
+  'cue',
+  'queue',
+  'ar',
+  'arr',
+  'ess',
+  'es',
+  'tee',
+  'tea',
+  'ewe',
+  'vee',
+  'ex',
+  'ecs',
+  'wye',
+  'zee',
+  'zed',
+]);
+
+const DIGIT_HOMOPHONES = new Set([
+  'zero',
   'one',
   'two',
-  'get',
-  'got',
-  'go',
-  'going',
-  'went',
-  'say',
-  'said',
-  'see',
-  'saw',
-  'know',
-  'knew',
-  'think',
-  'thought',
-  'make',
-  'made',
-  'take',
-  'took',
-  'come',
-  'came',
-  'look',
-  'want',
-  'use',
-  'used',
+  'three',
+  'four',
+  'five',
+  'six',
+  'seven',
+  'eight',
+  'nine',
 ]);
+
+const TRIVIAL_NON_TECH_TERMS = new Set([
+  'e.g.',
+  'e.g',
+  'i.e.',
+  'i.e',
+  'etc.',
+  'etc',
+  'for example',
+  'that is',
+  'et cetera',
+]);
+
+const GENERIC_COUNTRY_CODES = new Set(['US', 'UK', 'EU']);
+
+function isTrivialNonTechTerm(term) {
+  if (!term || typeof term !== 'object') return false;
+  const canonical = typeof term.canonical === 'string' ? term.canonical.trim().toLowerCase() : '';
+  const abbreviation =
+    typeof term.abbreviation === 'string' ? term.abbreviation.trim().toLowerCase() : '';
+  return TRIVIAL_NON_TECH_TERMS.has(canonical) || TRIVIAL_NON_TECH_TERMS.has(abbreviation);
+}
+
+function isGenericCountryCode(str) {
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  const compact = trimmed.replace(/[.-]+/g, '').toUpperCase();
+  return GENERIC_COUNTRY_CODES.has(compact);
+}
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -170,14 +181,29 @@ function escapeRegExp(str) {
 
 function tokenizeUtterance(text) {
   const tokens = [];
-  const re = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
+  const re = /[A-Za-z0-9*]+(?:['’*&-][A-Za-z0-9*]+)*(?:\+\+|#)?(?![A-Za-z0-9])/g;
   let m;
   while ((m = re.exec(text)) !== null) {
+    const raw = m[0];
+    const redacted = /\*/.test(raw) || !/[A-Za-z0-9]/.test(raw);
+    let boundaryBefore = false;
+    if (tokens.length > 0) {
+      const prev = tokens[tokens.length - 1];
+      const gap = text.slice(prev.end, m.index);
+      const hasClausePunct = /[?!;:\u2014]|--/.test(gap);
+      const hasDot = /\./.test(gap);
+      const isDottedInitialismJoin =
+        gap === '.' && /^[A-Za-z]$/.test(prev.raw) && /^[A-Za-z]$/.test(raw);
+      const hasSymbolGap = /[^\s,.'’-]/.test(gap) || /\s-|-\s/.test(gap);
+      boundaryBefore = hasClausePunct || hasSymbolGap || (hasDot && !isDottedInitialismJoin);
+    }
     tokens.push({
-      raw: m[0],
-      norm: m[0].toLowerCase(),
+      raw,
+      norm: raw.toLowerCase(),
       start: m.index,
-      end: m.index + m[0].length,
+      end: m.index + raw.length,
+      redacted,
+      boundaryBefore,
     });
   }
   return tokens;
@@ -187,16 +213,40 @@ function findBoundaryMatch(text, needle, { caseSensitive = false } = {}) {
   if (!text || !needle) return null;
   const escaped = escapeRegExp(needle.trim()).replace(/\s+/g, '\\s+');
   const flags = caseSensitive ? '' : 'i';
-  const re = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, flags);
+  const re = new RegExp(
+    `(?<![A-Za-z0-9])(?<![A-Za-z0-9]-)${escaped}(?![A-Za-z0-9]|-[A-Za-z0-9])`,
+    flags,
+  );
   const m = re.exec(text);
   return m ? m[0] : null;
+}
+
+function isPluralizedAllCapsAcronym(str) {
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  const compact = trimmed.replace(/[.-]+/g, '');
+  if (compact.length < 3 || compact.length > 5 || !compact.endsWith('s')) return false;
+  const stem = compact.slice(0, -1);
+  return stem === stem.toUpperCase() && /[A-Z]/.test(stem);
+}
+
+function isSingleWordTerm(str) {
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (!trimmed || /[\s\-_/.]/.test(trimmed)) return false;
+  const base = isPluralizedAllCapsAcronym(trimmed) ? trimmed.slice(0, -1) : trimmed;
+  return splitCompoundSegments(base).length === 1;
 }
 
 function isShortAllCapsAcronym(str) {
   if (typeof str !== 'string') return false;
   const trimmed = str.trim();
   if (!trimmed || /\s/.test(trimmed)) return false;
-  const compact = trimmed.replace(/[.-]+/g, '');
+  let compact = trimmed.replace(/[.-]+/g, '');
+  if (compact.length >= 3 && compact.endsWith('s') && /[A-Z0-9]/.test(compact[compact.length - 2])) {
+    compact = compact.slice(0, -1);
+  }
   return (
     compact.length >= 2 &&
     compact.length <= 4 &&
@@ -210,6 +260,30 @@ function isUppercaseAcronymSpan(spanText) {
   const trimmed = spanText.trim();
   if (!trimmed) return false;
   return trimmed === trimmed.toUpperCase() && /[A-Z]/.test(trimmed);
+}
+
+function isAllCapsToken(raw) {
+  if (typeof raw !== 'string') return false;
+  return (
+    (/[A-Z]/.test(raw) && /^[A-Z0-9]{2,5}$/.test(raw)) ||
+    /^[A-Z0-9](?:&[A-Z0-9]){1,3}$/.test(raw)
+  );
+}
+
+function normalizeAlnumUpper(s) {
+  return typeof s === 'string' ? s.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
+}
+
+function matchesAllCapsTarget(compactSpan, term) {
+  if (!compactSpan || !term) return false;
+  if (normalizeAlnumUpper(term.canonical) === compactSpan) return true;
+  if (normalizeAlnumUpper(term.abbreviation) === compactSpan) return true;
+  if (Array.isArray(term.aliases)) {
+    for (const a of term.aliases) {
+      if (normalizeAlnumUpper(a) === compactSpan) return true;
+    }
+  }
+  return false;
 }
 
 function isShortAcronymVariant(variant, term) {
@@ -227,6 +301,105 @@ function isShortAcronymVariant(variant, term) {
     return true;
   }
   return false;
+}
+
+function isAllowedInitialismSpan(slice, isUpperSpan, variantLabel) {
+  if (slice.some((t) => /[+#]/.test(t.raw))) return false;
+  if (isUpperSpan) return true;
+  const targetInitCompact = String(variantLabel || '')
+    .replace(/:(?:init|compound)$/, '')
+    .replace(/[^A-Za-z0-9]/g, '');
+  const targetInitLen = targetInitCompact.length;
+
+  if (slice.length === 1) {
+    if (targetInitLen <= 2) return false;
+    return !isCommonEnglishWord(slice[0].norm);
+  }
+
+  if (targetInitLen <= 2) {
+    return slice.every(
+      (t) => EXPLICIT_LETTER_HOMOPHONES.has(t.norm) || DIGIT_HOMOPHONES.has(t.norm),
+    );
+  }
+
+  // 3+ letter spoken initialism: reject prose stopwords (unless explicit letter/digit homophones)
+  // and reject all-bare-single-letter lowercase spans
+  let hasMultiCharToken = false;
+  for (const t of slice) {
+    if (t.norm.length >= 2) hasMultiCharToken = true;
+    const isHomophoneOrDigit =
+      EXPLICIT_LETTER_HOMOPHONES.has(t.norm) || DIGIT_HOMOPHONES.has(t.norm);
+    if (isHomophoneOrDigit) continue;
+    if (COMMON_ENGLISH_WORDS.has(t.norm)) return false;
+    const isSingleLetter = t.raw.length === 1 && /^[a-z]$/.test(t.raw);
+    if (!isSingleLetter && isCommonEnglishWord(t.norm)) return false;
+  }
+  return hasMultiCharToken;
+}
+
+function getTargetSegmentPhones(seg) {
+  if (
+    /^[A-Z]$/.test(seg) ||
+    /^[0-9]+$/.test(seg) ||
+    (seg.length <= 4 && /^[A-Z0-9]+$/.test(seg))
+  ) {
+    const init = expandInitialism(seg);
+    if (init.length > 0) return init;
+  }
+  return textToArpabet(seg.toLowerCase());
+}
+
+function isBetterAlignment(a, b) {
+  if (!a) return false;
+  if (!b) return true;
+  return a.min > b.min || (a.min === b.min && a.sum > b.sum);
+}
+
+function minAlignedWordPanphonSimilarity(slicePhonesList, targetPhonesList) {
+  const m = slicePhonesList.length;
+  const n = targetPhonesList.length;
+  if (m === 0 || n === 0) return 0;
+
+  if (m === n) {
+    let minSim = 1;
+    for (let i = 0; i < m; i += 1) {
+      const sim = panphonSimilarity(slicePhonesList[i], targetPhonesList[i]);
+      if (sim < minSim) minSim = sim;
+    }
+    return minSim;
+  }
+
+  const k = Math.min(m, n);
+  const sims = Array.from({ length: m }, (_, i) =>
+    Array.from({ length: n }, (__, j) =>
+      panphonSimilarity(slicePhonesList[i], targetPhonesList[j]),
+    ),
+  );
+
+  let prevDp = Array.from({ length: m + 1 }, () =>
+    Array.from({ length: n + 1 }, () => ({ min: 1, sum: 0 })),
+  );
+  for (let p = 1; p <= k; p += 1) {
+    const currDp = Array.from({ length: m + 1 }, () => Array.from({ length: n + 1 }, () => null));
+    for (let i = p; i <= m; i += 1) {
+      for (let j = p; j <= n; j += 1) {
+        let bestState = null;
+        if (isBetterAlignment(currDp[i - 1][j], bestState)) bestState = currDp[i - 1][j];
+        if (isBetterAlignment(currDp[i][j - 1], bestState)) bestState = currDp[i][j - 1];
+        const base = prevDp[i - 1][j - 1];
+        if (base) {
+          const paired = {
+            min: Math.min(base.min, sims[i - 1][j - 1]),
+            sum: base.sum + sims[i - 1][j - 1],
+          };
+          if (isBetterAlignment(paired, bestState)) bestState = paired;
+        }
+        currDp[i][j] = bestState;
+      }
+    }
+    prevDp = currDp;
+  }
+  return prevDp[m][n]?.min ?? 0;
 }
 
 /**
@@ -261,15 +434,21 @@ export async function buildOrLoadGlossaryIndex({
     homeDir,
   });
 
-  const { sourceHash, resolvedSources, preloadedCommandResults } = await fingerprintGlossaryInputs({
-    sources: effectiveSources,
-    calendar,
-    confusionPairsInfo,
-    homeDir,
-    env,
-  });
+  const { baseSourceHash, sourceHash, resolvedSources, preloadedCommandResults } =
+    await fingerprintGlossaryInputs({
+      sources: effectiveSources,
+      calendar,
+      confusionPairsInfo,
+      homeDir,
+      env,
+    });
 
-  const cachePath = path.join(effectiveCacheDir, `glossary-index-${sourceHash}.json`);
+  const cachePath = path.join(effectiveCacheDir, `glossary-index-${baseSourceHash}.json`);
+
+  let baseCacheHit = false;
+  let baseTerms = null;
+  let idfMap = null;
+  let baseVariants = null;
 
   if (!noCache) {
     try {
@@ -278,90 +457,168 @@ export async function buildOrLoadGlossaryIndex({
       if (
         cached &&
         cached.schemaVersion === 'glossary-index.v1' &&
-        cached.sourceHash === sourceHash &&
+        (cached.baseSourceHash === baseSourceHash || cached.sourceHash === baseSourceHash) &&
         Array.isArray(cached.terms) &&
         Array.isArray(cached.variants) &&
         cached.idfMap &&
         typeof cached.idfMap === 'object'
       ) {
-        const variants = cached.variants.map((v) => ({
+        baseTerms = cached.terms;
+        idfMap = cached.idfMap;
+        baseVariants = cached.variants.map((v) => ({
           termIndex: v.termIndex,
           phones: v.phones,
           kind: v.kind,
           label: v.label,
           vector: unpackVectorBase64(v.vecB64),
         }));
-        return {
-          schemaVersion: 'glossary-index.v1',
-          sourceHash,
-          cachePath,
-          cacheHit: true,
-          terms: cached.terms,
-          idfMap: cached.idfMap,
-          variants,
-          confusionPairs: confusionPairsInfo.pairs,
-          confusionPairsPath: confusionPairsInfo.path,
-        };
+        baseCacheHit = true;
       }
     } catch {
       // Cache miss or corrupt cache file: rebuild cleanly below
     }
   }
 
-  const terms = await loadAllGlossaryTerms({
-    resolvedSources,
-    preloadedCommandResults,
-    calendar,
-    confusionPairs: confusionPairsInfo.pairs,
-  });
+  if (!baseCacheHit) {
+    baseTerms = await loadAllGlossaryTerms({
+      resolvedSources,
+      preloadedCommandResults,
+      calendar: null,
+      confusionPairs: confusionPairsInfo.pairs,
+    });
 
-  const rawVariants = [];
-  for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
-    const term = terms[termIndex];
-    if (typeof onPhonemize === 'function') {
-      onPhonemize(term);
+    const rawVariants = [];
+    for (let termIndex = 0; termIndex < baseTerms.length; termIndex += 1) {
+      const term = baseTerms[termIndex];
+      if (typeof onPhonemize === 'function') {
+        onPhonemize(term);
+      }
+      const expanded = expandTermVariants(term);
+      for (const v of expanded) {
+        rawVariants.push({
+          termIndex,
+          phones: v.phones,
+          kind: v.kind,
+          label: v.label,
+        });
+      }
     }
-    const expanded = expandTermVariants(term);
-    for (const v of expanded) {
-      rawVariants.push({
-        termIndex,
-        phones: v.phones,
-        kind: v.kind,
-        label: v.label,
-      });
+
+    idfMap = computeIdfMap(rawVariants.map((v) => v.phones));
+    baseVariants = rawVariants.map((v) => ({
+      ...v,
+      vector: projectPhonesToVector(v.phones, idfMap),
+    }));
+
+    if (!noCache) {
+      const serializable = {
+        schemaVersion: 'glossary-index.v1',
+        baseSourceHash,
+        sourceHash: baseSourceHash,
+        createdAt: new Date().toISOString(),
+        totalTerms: baseTerms.length,
+        terms: baseTerms,
+        idfMap,
+        variants: baseVariants.map((v) => ({
+          termIndex: v.termIndex,
+          phones: v.phones,
+          kind: v.kind,
+          label: v.label,
+          vecB64: packVectorBase64(v.vector),
+        })),
+      };
+      await writeFileAtomic(cachePath, `${JSON.stringify(serializable)}\n`);
     }
   }
 
-  const idfMap = computeIdfMap(rawVariants.map((v) => v.phones));
-  const variants = rawVariants.map((v) => ({
-    ...v,
-    vector: projectPhonesToVector(v.phones, idfMap),
-  }));
+  let terms = baseTerms;
+  let variants = baseVariants;
+  const calRawTerms = calendar ? extractCalendarTerms(calendar) : [];
 
-  if (!noCache) {
-    const serializable = {
-      schemaVersion: 'glossary-index.v1',
-      sourceHash,
-      createdAt: new Date().toISOString(),
-      totalTerms: terms.length,
-      terms,
-      idfMap,
-      variants: variants.map((v) => ({
-        termIndex: v.termIndex,
-        phones: v.phones,
-        kind: v.kind,
-        label: v.label,
-        vecB64: packVectorBase64(v.vector),
-      })),
-    };
-    await writeFileAtomic(cachePath, `${JSON.stringify(serializable)}\n`);
+  if (calRawTerms.length > 0) {
+    terms = baseTerms.map((t) => ({
+      ...t,
+      aliases: Array.isArray(t.aliases) ? [...t.aliases] : [],
+    }));
+    variants = [...baseVariants];
+
+    const termIndexByKey = new Map();
+    for (let i = 0; i < terms.length; i += 1) {
+      termIndexByKey.set(terms[i].canonical.toLowerCase(), i);
+    }
+
+    for (const calEntry of calRawTerms) {
+      if (!calEntry || !calEntry.canonical) continue;
+      const key = calEntry.canonical.toLowerCase();
+      const existingIdx = termIndexByKey.get(key);
+      if (existingIdx === undefined) {
+        const newIdx = terms.length;
+        const newTerm = {
+          canonical: calEntry.canonical,
+          abbreviation: calEntry.abbreviation ?? null,
+          definition: calEntry.definition ?? null,
+          aliases: Array.isArray(calEntry.aliases) ? [...calEntry.aliases] : [],
+        };
+        terms.push(newTerm);
+        termIndexByKey.set(key, newIdx);
+
+        if (typeof onPhonemize === 'function') {
+          onPhonemize(newTerm);
+        }
+        const expanded = expandTermVariants(newTerm);
+        for (const v of expanded) {
+          variants.push({
+            termIndex: newIdx,
+            phones: v.phones,
+            kind: v.kind,
+            label: v.label,
+            vector: projectPhonesToVector(v.phones, idfMap),
+          });
+        }
+      } else {
+        const existing = terms[existingIdx];
+        let needsAbbrevVariants = false;
+        if (!existing.abbreviation && calEntry.abbreviation) {
+          existing.abbreviation = calEntry.abbreviation;
+          needsAbbrevVariants = true;
+        }
+        if (!existing.definition && calEntry.definition) {
+          existing.definition = calEntry.definition;
+        }
+        if (needsAbbrevVariants) {
+          if (typeof onPhonemize === 'function') {
+            onPhonemize(existing);
+          }
+          const seenKeys = new Set(
+            variants
+              .filter((v) => v.termIndex === existingIdx)
+              .map((v) => v.phones.join(' ')),
+          );
+          const expanded = expandTermVariants(existing);
+          for (const v of expanded) {
+            const pKey = v.phones.join(' ');
+            if (seenKeys.has(pKey)) continue;
+            seenKeys.add(pKey);
+            variants.push({
+              termIndex: existingIdx,
+              phones: v.phones,
+              kind: v.kind,
+              label: v.label,
+              vector: projectPhonesToVector(v.phones, idfMap),
+            });
+          }
+        }
+      }
+    }
   }
 
   return {
     schemaVersion: 'glossary-index.v1',
+    baseSourceHash,
     sourceHash,
     cachePath,
-    cacheHit: false,
+    cacheHit: calRawTerms.length === 0 ? baseCacheHit : false,
+    baseCacheHit,
     terms,
     idfMap,
     variants,
@@ -370,13 +627,48 @@ export async function buildOrLoadGlossaryIndex({
   };
 }
 
-function isIdentityExact(m) {
-  return (
-    m.matchSource === 'exact' &&
-    typeof m.matchedSpan === 'string' &&
-    typeof m.canonical === 'string' &&
-    m.matchedSpan.trim().toLowerCase() === m.canonical.trim().toLowerCase()
-  );
+function extractPluralPossessiveAcronymStem(raw, knownAcronymsUpper) {
+  if (typeof raw !== 'string') return null;
+  let stem = null;
+  if (/^[A-Za-z0-9-]+['’]s$/i.test(raw)) {
+    stem = raw.slice(0, -2);
+  } else if (/^[A-Za-z0-9-]+s$/i.test(raw) && raw.length >= 3) {
+    stem = raw.slice(0, -1);
+  }
+  if (!stem || stem.length < 2) return null;
+  const compact = stem.replace(/[^A-Za-z0-9]/g, '');
+  if (compact.length < 2 || compact.length > 6) return null;
+  const upper = compact.toUpperCase();
+  const hasDigit = /[0-9]/.test(compact);
+  const isAllCapsStem = /^[A-Z0-9]{2,6}$/.test(compact);
+  const isConsonantOnly = !/[aeiouy]/i.test(compact);
+  const isKnown = knownAcronymsUpper.has(upper);
+  if (hasDigit || isAllCapsStem || isConsonantOnly || isKnown) {
+    return upper;
+  }
+  return null;
+}
+
+function exactSpecificityScore(m) {
+  let score = 0;
+  const def = typeof m.definition === 'string' ? m.definition.trim() : '';
+  if (def && def !== 'Term from calendar event metadata') {
+    score += 4;
+  }
+  if (def) {
+    score += 2;
+  }
+  if (
+    typeof m.abbreviation === 'string' &&
+    m.abbreviation.trim() &&
+    m.abbreviation.trim().toLowerCase() !== m.canonical.trim().toLowerCase()
+  ) {
+    score += 2;
+  }
+  if (m.canonical.replace(/[^A-Za-z0-9]/g, '').length >= 3) {
+    score += 1;
+  }
+  return score;
 }
 
 /**
@@ -405,8 +697,23 @@ export function matchTranscriptGlossary(
   const idfMap = index?.idfMap || {};
 
   const termByCanonicalLower = new Map();
+  const knownAcronymsUpper = new Set(COMMON_KNOWN_ACRONYMS);
   for (let i = 0; i < terms.length; i += 1) {
-    termByCanonicalLower.set(terms[i].canonical.toLowerCase(), terms[i]);
+    const term = terms[i];
+    termByCanonicalLower.set(term.canonical.toLowerCase(), term);
+    for (const cand of [term.canonical, term.abbreviation, ...(term.aliases || [])]) {
+      if (typeof cand !== 'string') continue;
+      const trimmed = cand.trim();
+      if (!trimmed || /\s/.test(trimmed)) continue;
+      const compact = trimmed.replace(/[^A-Za-z0-9]/g, '');
+      if (
+        compact.length >= 2 &&
+        compact.length <= 6 &&
+        (/[0-9]/.test(compact) || (compact.match(/[A-Z]/g) || []).length >= 2)
+      ) {
+        knownAcronymsUpper.add(compact.toUpperCase());
+      }
+    }
   }
 
   const matchesByCanonical = new Map();
@@ -457,6 +764,7 @@ export function matchTranscriptGlossary(
   // Precompute exact match rules per term
   const exactRules = [];
   for (const term of terms) {
+    if (isTrivialNonTechTerm(term)) continue;
     const candidates = [term.canonical, term.abbreviation, ...(term.aliases || [])].filter(
       (s) => typeof s === 'string' && s.trim().length >= 2,
     );
@@ -465,44 +773,58 @@ export function matchTranscriptGlossary(
       isShortAllCapsAcronym(term.canonical) || isShortAllCapsAcronym(term.abbreviation);
     for (const cand of uniqueCandidates) {
       const trimmed = cand.trim();
+      if (isGenericCountryCode(trimmed)) {
+        continue;
+      }
       const compact = trimmed.replace(/[.-]+/g, '');
       const isShortAllCaps =
         compact.length <= 5 &&
         compact === compact.toUpperCase() &&
         /[A-Z]/.test(compact) &&
         !/\s/.test(trimmed);
+      const isPluralShortAcronym = isPluralizedAllCapsAcronym(trimmed);
       const isLowerForShortAcronym =
         hasShortAcronym &&
         !/\s/.test(trimmed) &&
         compact.length <= 4 &&
         !isUppercaseAcronymSpan(trimmed) &&
+        !isPluralShortAcronym &&
         (trimmed.toLowerCase() === (term.abbreviation || '').trim().toLowerCase() ||
           trimmed.toLowerCase() === (term.canonical || '').trim().toLowerCase());
       if (isLowerForShortAcronym) {
         continue;
       }
+      const isTwoCharAlpha = compact.length <= 2 && !/[0-9]/.test(compact);
+      const isCommonWord =
+        isCommonEnglishWord(trimmed.toLowerCase()) || isCommonEnglishWord(compact.toLowerCase());
+      const isSingleCommonWord =
+        !/\s/.test(trimmed) && COMMON_ENGLISH_WORDS.has(trimmed.toLowerCase());
+      const requiresUppercaseAcronym =
+        (isShortAllCaps && (isTwoCharAlpha || isCommonWord)) ||
+        (hasShortAcronym && isShortAllCaps && isTwoCharAlpha) ||
+        isSingleCommonWord;
       exactRules.push({
         term,
         needle: cand,
-        caseSensitive: isShortAllCaps,
-        requiresUppercaseAcronym: hasShortAcronym && isShortAllCaps && compact.length <= 4,
+        caseSensitive: (requiresUppercaseAcronym && isShortAllCaps) || isPluralShortAcronym,
+        requiresUppercaseAcronym,
       });
     }
   }
 
-  // Span lookup cache across utterances: cacheKey -> bestMatch | null
-  const spanResultCache = new Map();
+  // Span lookup cache across utterances: normSpan -> Array<{ variant, cos, pSim }>
+  const spanCandidateCache = new Map();
 
-  const evaluateSpan = (normSpan, { allowShortAcronymPhonetic = true } = {}) => {
-    const cacheKey = `${allowShortAcronymPhonetic ? '1' : '0'}:${normSpan}`;
-    if (spanResultCache.has(cacheKey)) {
-      return spanResultCache.get(cacheKey);
+  const getTopPhoneticCandidates = (normSpan, phonesOverride = null) => {
+    const cacheKey = phonesOverride ? `init:${normSpan}` : normSpan;
+    if (spanCandidateCache.has(cacheKey)) {
+      return spanCandidateCache.get(cacheKey);
     }
 
-    const phones = textToArpabet(normSpan);
+    const phones = phonesOverride || textToArpabet(normSpan);
     if (phones.length < 2 || variants.length === 0) {
-      spanResultCache.set(cacheKey, null);
-      return null;
+      spanCandidateCache.set(cacheKey, []);
+      return [];
     }
 
     const queryVec = projectPhonesToVector(phones, idfMap);
@@ -511,9 +833,6 @@ export function matchTranscriptGlossary(
     const top = [];
     for (let i = 0; i < variants.length; i += 1) {
       const v = variants[i];
-      if (!allowShortAcronymPhonetic && isShortAcronymVariant(v, terms[v.termIndex])) {
-        continue;
-      }
       const cos = cosineSimilarity(queryVec, v.vector);
       if (cos < minCosinePrefilter) continue;
       if (top.length < topK) {
@@ -527,31 +846,189 @@ export function matchTranscriptGlossary(
       }
     }
 
-    if (top.length === 0) {
-      spanResultCache.set(cacheKey, null);
-      return null;
-    }
-
-    // Rerank top-K via PanPhon articulatory feature weighted Levenshtein edit distance
-    let best = null;
+    const reranked = [];
     for (const cand of top) {
       const pSim = panphonSimilarity(phones, cand.variant.phones);
-      if (pSim < threshold - 0.02) continue;
+      if (pSim >= threshold - 0.02) {
+        reranked.push({ variant: cand.variant, cos: cand.cos, pSim });
+      }
+    }
+
+    spanCandidateCache.set(cacheKey, reranked);
+    return reranked;
+  };
+
+  const evaluateSpan = (normSpan, { slice, matchedSpan, isUpperSpan, allCommon }) => {
+    const isDottedUpperInitialism =
+      isUpperSpan &&
+      matchedSpan.includes('.') &&
+      slice.length >= 2 &&
+      slice.every((t) => /^[A-Z0-9]$/.test(t.raw));
+    const compactSpan = matchedSpan.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    const phonesOverride = isDottedUpperInitialism ? expandInitialism(compactSpan) : null;
+    const candidates = getTopPhoneticCandidates(normSpan, phonesOverride);
+    if (candidates.length === 0) return null;
+
+    const isUpperShortSpan = isUpperSpan && compactSpan.length >= 2 && compactSpan.length <= 5;
+    const allCapsTokens = slice.filter((t) => isAllCapsToken(t.raw));
+    const singlePluralAcronymStem =
+      slice.length === 1
+        ? extractPluralPossessiveAcronymStem(slice[0].raw, knownAcronymsUpper)
+        : null;
+    const pluralAcronymStems =
+      slice.length >= 2
+        ? slice
+            .map((t) => extractPluralPossessiveAcronymStem(t.raw, knownAcronymsUpper))
+            .filter(Boolean)
+        : [];
+
+    let best = null;
+    for (const cand of candidates) {
+      const term = terms[cand.variant.termIndex];
+      if (isTrivialNonTechTerm(term)) {
+        continue;
+      }
+      const labelBase = String(cand.variant.label || '')
+        .replace(/:(?:init|compound)$/, '')
+        .trim();
+      if (
+        isGenericCountryCode(matchedSpan) ||
+        isGenericCountryCode(labelBase) ||
+        (isUpperShortSpan && isGenericCountryCode(compactSpan))
+      ) {
+        continue;
+      }
+
+      // Block pluralized/possessive known acronyms ("Llms", "c2's") from matching a different acronym ("MHz", "CS")
+      if (singlePluralAcronymStem) {
+        if (!matchesAllCapsTarget(singlePluralAcronymStem, term)) {
+          continue;
+        }
+      } else if (
+        pluralAcronymStems.length > 0 &&
+        (cand.variant.kind === 'initialism' || isShortAcronymVariant(cand.variant, term))
+      ) {
+        const matchesStem = pluralAcronymStems.some((stem) => matchesAllCapsTarget(stem, term));
+        if (!matchesStem && !matchesAllCapsTarget(compactSpan, term)) {
+          continue;
+        }
+      }
+
+      // Never allow an already-valid uppercase acronym/abbreviated tech token (TS, PC, LLM, CSV, CIA, R&D, API, RX, TX, PR, CI)
+      // to match a different acronym via phonetic or initialism substitution.
+      if (isUpperShortSpan) {
+        if (!matchesAllCapsTarget(compactSpan, term)) {
+          continue;
+        }
+      } else if (
+        allCapsTokens.length > 0 &&
+        (cand.variant.kind === 'initialism' || isShortAcronymVariant(cand.variant, term))
+      ) {
+        const matchesAnyToken = allCapsTokens.some((t) =>
+          matchesAllCapsTarget(t.raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase(), term),
+        );
+        if (!matchesAnyToken && !matchesAllCapsTarget(compactSpan, term)) {
+          continue;
+        }
+      }
+
+      const isSingleWordCanonical = isSingleWordTerm(term.canonical);
+      const isSingleWordTarget = isSingleWordCanonical || (Boolean(labelBase) && isSingleWordTerm(labelBase));
+      const isShortAcronymCand = isShortAcronymVariant(cand.variant, term);
+
+      if (cand.variant.kind === 'initialism') {
+        if (!isAllowedInitialismSpan(slice, isUpperSpan, cand.variant.label)) {
+          continue;
+        }
+      } else {
+        if (slice.length === 1 && isCommonEnglishWord(slice[0].norm)) {
+          continue;
+        }
+        if (allCommon && !isUpperSpan) {
+          continue;
+        }
+        if (slice.length >= 2 && isSingleWordTarget) {
+          const leadStop = COMMON_ENGLISH_WORDS.has(slice[0].norm);
+          const tailStop = COMMON_ENGLISH_WORDS.has(slice[slice.length - 1].norm);
+          if (!isShortAcronymCand && (leadStop || tailStop)) {
+            continue;
+          }
+          if (isShortAcronymCand && (leadStop || (tailStop && cand.pSim < 0.98))) {
+            continue;
+          }
+        }
+        if (slice.length >= 2) {
+          const targetSegments = splitCompoundSegments(labelBase);
+          if (targetSegments.length >= 2) {
+            const slicePhonesList = slice
+              .map((t) => textToArpabet(t.norm))
+              .filter((phones) => phones.length > 0);
+            const targetPhonesList = targetSegments
+              .map((seg) => getTargetSegmentPhones(seg))
+              .filter((phones) => phones.length > 0);
+            if (slicePhonesList.length >= 2 && targetPhonesList.length >= 2) {
+              const minWordSim = minAlignedWordPanphonSimilarity(slicePhonesList, targetPhonesList);
+              if (minWordSim < 0.72 && cand.pSim < 0.94) {
+                continue;
+              }
+            }
+          }
+        }
+      }
 
       let finalScore;
       let matchSource;
-      if (cand.variant.kind === 'initialism' && pSim >= 0.995) {
+      if (cand.variant.kind === 'initialism' && cand.pSim >= 0.995) {
         finalScore = 1.0;
         matchSource = 'initialism';
       } else if (cand.variant.kind === 'initialism') {
-        finalScore = pSim;
+        finalScore = 0.35 * cand.cos + 0.65 * cand.pSim;
         matchSource = 'initialism';
       } else {
-        finalScore = 0.2 * cand.cos + 0.8 * pSim;
+        finalScore = 0.2 * cand.cos + 0.8 * cand.pSim;
         matchSource = 'phonetic';
       }
 
-      if (finalScore < threshold) continue;
+      let effectiveThreshold = threshold;
+      if (matchSource === 'phonetic') {
+        if (slice.length === 1) {
+          effectiveThreshold = Math.max(effectiveThreshold, DEFAULT_SINGLE_TOKEN_PHONETIC_SCORE);
+          if (
+            !isUpperSpan &&
+            isSingleWordTarget &&
+            compactSpan !== normalizeAlnumUpper(term.canonical) &&
+            compactSpan !== normalizeAlnumUpper(labelBase)
+          ) {
+            const isAcronymTarget =
+              isShortAcronymCand ||
+              /[A-Z0-9]{2,}/.test(term.canonical) ||
+              /[A-Z0-9]{2,}/.test(labelBase);
+            if ((isStandardEnglishWord(slice[0].norm) || !isAcronymTarget) && cand.pSim < 0.96) {
+              continue;
+            }
+            if (isStandardEnglishWord(slice[0].norm) || !isAcronymTarget) {
+              effectiveThreshold = Math.max(effectiveThreshold, 0.96);
+            }
+          }
+        }
+        if (isShortAcronymCand) {
+          const allNonCommonOrHomophone = slice.every(
+            (t) =>
+              !isCommonEnglishWord(t.norm) ||
+              EXPLICIT_LETTER_HOMOPHONES.has(t.norm) ||
+              DIGIT_HOMOPHONES.has(t.norm),
+          );
+          const hasCommonWord = slice.some((t) => isCommonEnglishWord(t.norm));
+          const hasStopword = slice.some((t) => COMMON_ENGLISH_WORDS.has(t.norm));
+          if (slice.length >= 2 && !allNonCommonOrHomophone) {
+            effectiveThreshold = Math.max(effectiveThreshold, 0.92);
+          }
+          if (hasCommonWord && hasStopword) {
+            effectiveThreshold = Math.max(effectiveThreshold, 0.94);
+          }
+        }
+      }
+      if (finalScore < effectiveThreshold) continue;
       if (
         !best ||
         finalScore > best.score ||
@@ -560,14 +1037,13 @@ export function matchTranscriptGlossary(
             (MATCH_SOURCE_PRIORITY[best.matchSource] || 0))
       ) {
         best = {
-          term: terms[cand.variant.termIndex],
+          term,
           score: finalScore,
           matchSource,
         };
       }
     }
 
-    spanResultCache.set(cacheKey, best);
     return best;
   };
 
@@ -614,16 +1090,49 @@ export function matchTranscriptGlossary(
     // 3. Sliding 1-5 word caption spans -> ARPAbet -> 384D cosine kNN -> Top-15 PanPhon rerank
     const tokens = tokenizeUtterance(text);
     for (let startIdx = 0; startIdx < tokens.length; startIdx += 1) {
+      if (tokens[startIdx].redacted) continue;
       const maxWin = Math.min(5, tokens.length - startIdx);
       for (let win = 1; win <= maxWin; win += 1) {
+        const endTok = tokens[startIdx + win - 1];
+        if (endTok.redacted) break;
+        if (win >= 2 && endTok.boundaryBefore) break;
         const slice = tokens.slice(startIdx, startIdx + win);
-        if (win === 1 && STOPWORDS_1W.has(slice[0].norm)) {
+        const matchedSpan = text.slice(slice[0].start, slice[slice.length - 1].end);
+        const compactSpan = matchedSpan.replace(/[^A-Za-z0-9]/g, '');
+
+        if (/^[\d.,\s]+$/.test(matchedSpan.trim()) || compactSpan.length < 2) {
           continue;
         }
-        const matchedSpan = text.slice(slice[0].start, slice[slice.length - 1].end);
-        const allowShortAcronymPhonetic = win > 1 || isUppercaseAcronymSpan(matchedSpan);
+
+        const isUpperSpan = isUppercaseAcronymSpan(matchedSpan);
+
+        if (
+          win === 1 &&
+          (slice[0].norm.length < 2 || (!isUpperSpan && isCommonEnglishWord(slice[0].norm)))
+        ) {
+          continue;
+        }
+
+        if (
+          win >= 2 &&
+          !isUpperSpan &&
+          slice.every((t) => t.raw.length === 1 && /^[a-z]$/.test(t.raw))
+        ) {
+          continue;
+        }
+
+        const allCommon = slice.every((t) => COMMON_ENGLISH_WORDS.has(t.norm));
+        const isSpokenLetterDigits =
+          win >= 2 &&
+          slice.every(
+            (t) => EXPLICIT_LETTER_HOMOPHONES.has(t.norm) || DIGIT_HOMOPHONES.has(t.norm),
+          );
+        if (win >= 2 && allCommon && !isUpperSpan && !isSpokenLetterDigits) {
+          continue;
+        }
+
         const normSpan = slice.map((t) => t.norm).join(' ');
-        const hit = evaluateSpan(normSpan, { allowShortAcronymPhonetic });
+        const hit = evaluateSpan(normSpan, { slice, matchedSpan, isUpperSpan, allCommon });
         if (hit) {
           recordMatch({
             canonical: hit.term.canonical,
@@ -639,18 +1148,44 @@ export function matchTranscriptGlossary(
     }
   }
 
-  const sorted = Array.from(matchesByCanonical.values())
+  const allMatches = Array.from(matchesByCanonical.values());
+  const exactMatches = allMatches
+    .filter((m) => m.matchSource === 'exact')
     .toSorted((a, b) => {
-      const aIdExact = isIdentityExact(a);
-      const bIdExact = isIdentityExact(b);
-      if (aIdExact !== bIdExact) return aIdExact ? 1 : -1;
+      const specDiff = exactSpecificityScore(b) - exactSpecificityScore(a);
+      if (specDiff !== 0) return specDiff;
+      if (b.utteranceIds.size !== a.utteranceIds.size) {
+        return b.utteranceIds.size - a.utteranceIds.size;
+      }
+      if (b.score !== a.score) return b.score - a.score;
+      return a.canonical.localeCompare(b.canonical);
+    });
+
+  const fixMatches = allMatches
+    .filter((m) => m.matchSource !== 'exact')
+    .toSorted((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       if (b.priority !== a.priority) return b.priority - a.priority;
       if (b.utteranceIds.size !== a.utteranceIds.size) {
         return b.utteranceIds.size - a.utteranceIds.size;
       }
       return a.canonical.localeCompare(b.canonical);
-    })
+    });
+
+  const exactReserveTarget = Math.min(
+    DEFAULT_EXACT_RESERVED_SLOTS,
+    Math.floor((cap * DEFAULT_EXACT_RESERVED_SLOTS) / DEFAULT_MAX_MATCHES),
+  );
+  const reservedExact = exactMatches.slice(0, exactReserveTarget);
+  const remainingForFixes = Math.max(0, cap - reservedExact.length);
+  const chosenFixes = fixMatches.slice(0, remainingForFixes);
+  const leftoverSlots = Math.max(0, cap - reservedExact.length - chosenFixes.length);
+  const extraExact =
+    leftoverSlots > 0
+      ? exactMatches.slice(reservedExact.length, reservedExact.length + leftoverSlots)
+      : [];
+
+  const sorted = [...chosenFixes, ...reservedExact, ...extraExact]
     .slice(0, cap)
     .map((m) => ({
       canonical: m.canonical,

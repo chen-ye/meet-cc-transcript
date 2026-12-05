@@ -114,6 +114,7 @@ export function buildDiscoveryPrompt({
     '',
     'STRICT RULES:',
     '- Read-only investigation ONLY. Never attempt to edit, create, update, delete, comment, or transition any file or external ticket.',
+    '- Budget tool calls conservatively: aim for <= 12 focused read/search tool calls total, then immediately invoke `submit_links` before hitting step or timeout limits.',
     '- Prefer `read`, `glob`, and `grep` for vault files, read-only MCP/Code Mode tools when available, and simple unchained CLI commands (`jira show`, `jira search`, `rg`).',
     '- NEVER use shell `for` loops, pipes (`|`), `;`, `&&`, command substitution, redirections, or `uv run` — chained or complex shell commands are blocked.',
     '- Do NOT re-report URLs or issue keys already explicitly listed in the Exclude section below unless resolving a contradiction/supersession.',
@@ -188,7 +189,7 @@ export function buildDiscoveryPrompt({
   lines.push(
     '',
     '## Output Submission (`submit_links` Tool)',
-    '- When your investigation is complete, submit your final structured output by calling the `submit_links` tool (exposed as `meeting_link_output_submit_links` or `submit_links`) with `{ cues, verified, possibleRelated }`.',
+    '- Once your <= 12-call investigation budget is spent (or earlier once top leads are verified), immediately call `submit_links` (exposed as `meeting_link_output_submit_links` or `submit_links`) with `{ cues, verified, possibleRelated }` on this turn—do not keep browsing past step limits.',
     '- If `submit_links` returns a validation error, fix the arguments and call `submit_links` again before finishing.',
     '- Only if the `submit_links` tool is unavailable, return ONLY a single JSON object (no surrounding prose) matching:',
     JSON.stringify(

@@ -1235,3 +1235,100 @@ test('HUD gripper drags, clamps to viewport, persists position, resets on dblcli
   assert.equal(panel._isDrawerOpen, true);
   assert.equal(panel.shadowRoot.getElementById('drawer').classList.contains('is-open'), true);
 });
+
+test('reconcileEntry keeps entry.timestamp anchored to startMs when late DOM updates advance endMs', async (t) => {
+  const requests = [];
+  const captionBlocks = [];
+  let observerCb = null;
+
+  const captionRegion = {
+    tagName: 'DIV',
+    nodeType: 1,
+    children: captionBlocks
+  };
+
+  const harness = createSandboxHarness({
+    pathname: '/abc-defg-hij',
+    title: 'Meet - abc-defg-hij',
+    requests
+  });
+  t.after(() => harness.cleanup());
+
+  let fakeWallClock = new Date(2026, 10, 12, 10, 0, 5).getTime();
+  harness.sandbox.Date = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(fakeWallClock);
+      else super(...args);
+    }
+    static now() {
+      return fakeWallClock;
+    }
+  };
+  harness.sandbox.Node = { ELEMENT_NODE: 1 };
+  harness.sandbox.MutationObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe(target) {
+      if (target === captionRegion) observerCb = this._cb;
+    }
+    disconnect() {}
+  };
+
+  harness.bySelector.set(
+    '[aria-label*="Leave call" i], [aria-label*="call controls" i], [role="toolbar"] button[aria-label*="caption" i]',
+    [makeElement({ tagName: 'BUTTON', attributes: { 'aria-label': 'Leave call' } })]
+  );
+  harness.bySelector.set('[role="region"][aria-label*="caption" i]', [captionRegion]);
+
+  await harness.tickInterval();
+  assert.ok(observerCb, 'expected caption MutationObserver to attach');
+
+  const liveTextNode = { textContent: 'Starting a long utterance.' };
+  const liveBlock = {
+    tagName: 'DIV',
+    nodeType: 1,
+    classList: { contains: () => false },
+    querySelector(sel) {
+      if (sel.includes('.KcIKyf')) return { textContent: 'Alex Rivera' };
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.ygicle')) return [liveTextNode];
+      return [];
+    },
+    cloneNode() {
+      return { textContent: liveTextNode.textContent, querySelectorAll: () => [] };
+    }
+  };
+  captionBlocks.push(liveBlock);
+  observerCb();
+
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  assert.equal(panel._transcript.length, 1);
+  const initialTimestamp = panel._transcript[0].timestamp;
+  const initialStartMs = panel._transcript[0].startMs;
+  assert.equal(initialStartMs, fakeWallClock);
+
+  // Advance wall clock by 25 seconds and mutate the same caption block + append same-speaker extension
+  fakeWallClock += 25_000;
+  liveTextNode.textContent = 'Starting a long utterance that continues for twenty-five seconds.';
+  observerCb();
+
+  assert.equal(panel._transcript.length, 1);
+  assert.equal(panel._transcript[0].startMs, initialStartMs);
+  assert.equal(panel._transcript[0].endMs, initialStartMs + 25_000);
+  assert.equal(panel._transcript[0].timestamp, initialTimestamp);
+
+  fakeWallClock += 10_000;
+  captionBlocks.push(
+    makeCaptionBlock(
+      'Alex Rivera',
+      'Starting a long utterance that continues for twenty-five seconds. Plus one more clause.'
+    )
+  );
+  observerCb();
+
+  assert.equal(panel._transcript.length, 1);
+  assert.equal(panel._transcript[0].startMs, initialStartMs);
+  assert.equal(panel._transcript[0].endMs, initialStartMs + 35_000);
+  assert.equal(panel._transcript[0].timestamp, initialTimestamp);
+});

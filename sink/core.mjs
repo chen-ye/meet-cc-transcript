@@ -218,19 +218,67 @@ function renderHumanNote({
   ].join('\n');
 }
 
+function parseHmsSeconds(hms) {
+  const m = /^(\d{2}):(\d{2}):(\d{2})$/.exec(hms);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const min = Number(m[2]);
+  const ss = Number(m[3]);
+  if (hh > 23 || min > 59 || ss > 59) return null;
+  return hh * 3600 + min * 60 + ss;
+}
+
+function circularSecondsDiff(a, b) {
+  const diff = Math.abs(a - b);
+  return Math.min(diff, 86400 - diff);
+}
+
+function resolveUtteranceTimestamp(rawTimestamp, startMs, endMs) {
+  const timestamp = typeof rawTimestamp === 'string' ? rawTimestamp.trim() : '';
+  const hasFiniteStart = typeof startMs === 'number' && Number.isFinite(startMs);
+  const hasPositiveIntStart = Number.isInteger(startMs) && startMs > 0;
+
+  if (!timestamp) {
+    return hasFiniteStart ? formatLocalHms(startMs) : '00:00:00';
+  }
+
+  if (
+    hasPositiveIntStart &&
+    typeof endMs === 'number' &&
+    Number.isFinite(endMs) &&
+    endMs - startMs > 15_000
+  ) {
+    const startHms = formatLocalHms(startMs);
+    const endHms = formatLocalHms(endMs);
+    if (timestamp !== startHms) {
+      if (timestamp === endHms) {
+        return startHms;
+      }
+      const tsSec = parseHmsSeconds(timestamp);
+      const startSec = parseHmsSeconds(startHms);
+      const endSec = parseHmsSeconds(endHms);
+      if (
+        tsSec !== null &&
+        startSec !== null &&
+        endSec !== null &&
+        circularSecondsDiff(tsSec, endSec) <= 2 &&
+        circularSecondsDiff(tsSec, startSec) > 2
+      ) {
+        return startHms;
+      }
+    }
+  }
+
+  return timestamp;
+}
+
 function normalizeUtterance(u) {
   if (!u || typeof u !== 'object') return null;
   const speaker = typeof u.speaker === 'string' && u.speaker.trim() ? u.speaker.trim() : 'Speaker';
   const text = typeof u.text === 'string' ? u.text.trim() : '';
   const startMs = typeof u.startMs === 'number' && Number.isFinite(u.startMs) ? u.startMs : undefined;
   const endMs = typeof u.endMs === 'number' && Number.isFinite(u.endMs) ? u.endMs : undefined;
-  let timestamp = typeof u.timestamp === 'string' ? u.timestamp.trim() : '';
-  if (!timestamp && startMs !== undefined) {
-    timestamp = formatLocalHms(startMs);
-  }
-  if (!timestamp) {
-    timestamp = '00:00:00';
-  }
+  const timestamp = resolveUtteranceTimestamp(u.timestamp, startMs, endMs);
 
   const normalized = {
     speaker,

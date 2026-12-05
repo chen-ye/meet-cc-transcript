@@ -1958,15 +1958,23 @@ test('postprocessSummaryMarkdown prevents short-word acronym collisions, normali
   assert.ok(userPrompt.includes('"ess dee kay" -> **Software Development Kit** (SDK)'));
 
   const normText = normalizeSummaryTerminology(
-    'Unable to map Northbridge or North star, check MAP, and inspect fast wreck and ess dee kay.',
+    'Unable to map Northbridge or North star, check MAP, and inspect fast wreck and ess dee kay (are a / see if / start).',
     {
-      glossary,
+      glossary: {
+        matches: [
+          ...glossary.matches,
+          { canonical: 'ARRA', matchedSpan: 'are a', matchSource: 'phonetic', utteranceIds: ['u001'], score: 0.9 },
+          { canonical: 'CF', matchedSpan: 'see if', matchSource: 'phonetic', utteranceIds: ['u001'], score: 0.9 },
+          { canonical: 'STARC', matchedSpan: 'start', matchSource: 'phonetic', utteranceIds: ['u001'], score: 0.9 },
+        ],
+      },
       confusionPairs: [{ heard: 'MAP', canonical: 'Minimum Allocation Policy' }],
     },
   );
+  // Only explicit confusionPairs are regex-replaced; glossary.matches stay prompt-level hints so prose is never corrupted
   assert.equal(
     normText,
-    'Unable to map Northbridge or North star, check Minimum Allocation Policy, and inspect FastReq and SDK.',
+    'Unable to map Northbridge or North star, check Minimum Allocation Policy, and inspect fast wreck and ess dee kay (are a / see if / start).',
   );
 
   const rawBareCitations = [
@@ -1979,11 +1987,12 @@ test('postprocessSummaryMarkdown prevents short-word acronym collisions, normali
   const post = postprocessSummaryMarkdown(rawBareCitations, {
     transcript,
     glossary,
+    confusionPairs: [{ heard: 'fast wreck', canonical: 'FastReq' }],
     relTranscriptTarget: relTarget,
     sessionId,
   });
 
-  assert.ok(post.markdown.includes('Unable to map Northbridge with FastReq and SDK'));
+  assert.ok(post.markdown.includes('Unable to map Northbridge with FastReq and ess dee kay'));
   assert.ok(!post.markdown.includes('Minimum Allocation Policy'));
   assert.ok(!post.markdown.includes('Static Token Allocation Rule'));
   assert.ok(post.markdown.includes(`([[${relTarget}#^u001|14:50]])`));
@@ -2002,4 +2011,1367 @@ test('postprocessSummaryMarkdown prevents short-word acronym collisions, normali
   assert.ok(post.markdown.includes('model u888'));
   assert.ok(post.markdown.includes('`citation: u001`'));
   assert.ok(post.markdown.includes('https://example.com/u001'));
+});
+
+test('Stage 2 prompt and postprocessor enforce decisionCount===0 gate, banter suppression, - [ ] - [Owner] checkboxes, Related Context vault wikilinks, and chronological citation sorting', async () => {
+  const { buildSummarizeSystemPrompt } = await import('../src/summarize/index.mjs');
+
+  const sessionId = 'k-sync_1794330240000';
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'k-sync',
+    title: 'K-Sync Planning',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Good morning everyone, nice weekend!' },
+      { speaker: 'Sam Lee', timestamp: '10:01:00', text: 'Let us propose migrating ACME batching next week.' },
+      { speaker: 'Alex Rivera', timestamp: '10:02:00', text: 'I will test the FastReq adapter before Thursday.' },
+      { speaker: 'Sam Lee', timestamp: '10:03:00', text: 'Agreed to revisit ACME batching once metrics arrive.' },
+    ],
+  });
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+
+  const zeroDecisionMinutes = {
+    schemaVersion: 'minutes.v1',
+    sessionId,
+    title: 'K-Sync Planning',
+    transcriptUtterancesSha256: 'b'.repeat(64),
+    model: 'local:default',
+    chatterMode: 'aside',
+    singleSpeakerWarning: false,
+    verifiedSpeakers: ['Alex Rivera', 'Sam Lee'],
+    sections: [
+      {
+        heading: 'Asides',
+        items: [
+          {
+            id: 'm0',
+            speaker: 'Alex Rivera',
+            modality: 'aside',
+            text: 'Participants exchanged brief weekend greetings at start.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+        ],
+      },
+      {
+        heading: 'ACME Batching',
+        items: [
+          {
+            id: 'm1',
+            speaker: 'Sam Lee',
+            modality: 'proposal',
+            text: 'Migrate ACME batching next week pending metrics.',
+            context: null,
+            owner: 'Sam Lee',
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u002', 'u004'],
+          },
+          {
+            id: 'm2',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Test the FastReq adapter before Thursday.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: 'Thursday',
+            explicitCommitment: true,
+            utteranceIds: ['u003'],
+          },
+        ],
+      },
+    ],
+    unclearSpans: [],
+  };
+
+  // 1. Prompt gate checks when minutes has 0 decisions
+  const zeroDecPrompt = buildSummarizeSystemPrompt({
+    preset: 'auto',
+    minutes: zeroDecisionMinutes,
+  });
+  assert.match(
+    zeroDecPrompt,
+    /There are NO confirmed decisions in the structured minutes—do NOT emit a `### Decisions` heading; summarize proposals\/directions inside `### Key Topics`\./,
+  );
+  assert.match(zeroDecPrompt, /Banter suppression:/);
+
+  const withDecPrompt = buildSummarizeSystemPrompt({
+    preset: 'auto',
+    minutes: {
+      ...zeroDecisionMinutes,
+      sections: [
+        ...zeroDecisionMinutes.sections,
+        {
+          heading: 'Decisions',
+          items: [
+            {
+              id: 'm3',
+              speaker: 'Sam Lee',
+              modality: 'decision',
+              text: 'Ship K-Sync v2 this week.',
+              context: null,
+              owner: 'Sam Lee',
+              dueText: null,
+              explicitCommitment: true,
+              utteranceIds: ['u004'],
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.doesNotMatch(withDecPrompt, /There are NO confirmed decisions/);
+
+  // 2. Postprocessor checks: hedging Decisions stripped + emptied heading removed,
+  //    - [ ] - [Owner] fixed, Related Context single-bracket links converted, citations sorted ascending
+  const rawSummary = [
+    '### Summary',
+    'The team discussed ACME batching and FastReq adapter testing ([^u004], [^u002], [^u001]).',
+    '',
+    '### Decisions',
+    '- No formal consensus was reached on ACME batching.',
+    '- Pending decision on production cutover (not a hard commitment).',
+    '',
+    '### Action Items',
+    '- [ ] - [Alex Rivera] Test the FastReq adapter before Thursday [^u004, ^u003]',
+    '- [ ] - [Sam Lee]: Share ACME metrics after benchmarking [^u002]',
+    '- [ ] [PROJ-42](https://tracker.example.com/browse/PROJ-42) Track rollout [^u003]',
+    '',
+    '### Key Topics',
+    '#### ACME Batching',
+    '- Proposed migrating batching once metrics arrive ([u004, u002]).',
+    '',
+    '### Related Context',
+    `- **background_spec** [Meetings/_artifacts/${sessionId}-transcript.md (K-Sync Prior Call)]: Baseline metrics context.`,
+    '- **prior_decision** [Meetings/_artifacts/prev_1794000000000-transcript.md]',
+    '- **external** [Ticket PROJ-42](https://tracker.example.com/browse/PROJ-42): Open tracker item.',
+  ].join('\n');
+
+  const postObsidian = postprocessSummaryMarkdown(rawSummary, {
+    transcript,
+    minutes: zeroDecisionMinutes,
+    links: {
+      schemaVersion: 'links.v1',
+      sessionId,
+      agent: 'mock',
+      cues: [],
+      verified: [
+        {
+          cueId: null,
+          relation: 'background_spec',
+          target: {
+            source: 'vault',
+            id: `Meetings/_artifacts/${sessionId}-transcript.md`,
+            title: 'K-Sync Prior Call',
+            url: null,
+            status: null,
+            updatedAt: null,
+          },
+          evidenceQuote: 'Baseline metrics context',
+          rationale: 'Baseline metrics context.',
+          utteranceIds: ['u001'],
+        },
+        {
+          cueId: null,
+          relation: 'prior_decision',
+          target: {
+            source: 'vault',
+            id: 'Meetings/_artifacts/prev_1794000000000-transcript.md',
+            title: '',
+            url: null,
+            status: null,
+            updatedAt: null,
+          },
+          evidenceQuote: 'Prior decision',
+          rationale: 'Prior decision context.',
+          utteranceIds: ['u002'],
+        },
+        {
+          cueId: null,
+          relation: 'external',
+          target: {
+            source: 'jira',
+            id: 'PROJ-42',
+            title: 'Ticket PROJ-42',
+            url: 'https://tracker.example.com/browse/PROJ-42',
+            status: 'Open',
+            updatedAt: null,
+          },
+          evidenceQuote: 'Track rollout',
+          rationale: 'Open tracker item.',
+          utteranceIds: ['u003'],
+        },
+      ],
+      possibleRelated: [],
+      trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+    },
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  // Emptied hedging ### Decisions heading completely removed
+  assert.equal(postObsidian.markdown.includes('### Decisions'), false);
+  assert.equal(postObsidian.markdown.includes('No formal consensus'), false);
+  assert.equal(postObsidian.markdown.includes('Pending decision'), false);
+
+  // - [ ] - [Owner] normalized cleanly while preserving [PROJ-42](https://...)
+  assert.match(
+    postObsidian.markdown,
+    /^- \[ \] \*\*Alex Rivera\*\*: Test the FastReq adapter before Thursday/m,
+  );
+  assert.match(
+    postObsidian.markdown,
+    /^- \[ \] \*\*Sam Lee\*\*: Share ACME metrics after benchmarking/m,
+  );
+  assert.match(
+    postObsidian.markdown,
+    /^- \[ \] \[PROJ-42\]\(https:\/\/tracker\.example\.com\/browse\/PROJ-42\) Track rollout/m,
+  );
+
+  // Related Context single-bracket vault links converted to Obsidian wikilinks
+  assert.ok(
+    postObsidian.markdown.includes(
+      `[[Meetings/_artifacts/${sessionId}-transcript|K-Sync Prior Call]]`,
+    ),
+  );
+  assert.ok(
+    postObsidian.markdown.includes(
+      '[[Meetings/_artifacts/prev_1794000000000-transcript|Meetings/_artifacts/prev_1794000000000-transcript.md]]',
+    ),
+  );
+  assert.ok(
+    postObsidian.markdown.includes(
+      '[Ticket PROJ-42](https://tracker.example.com/browse/PROJ-42)',
+    ),
+  );
+
+  // Multi-citation groups sorted ascending by numeric u### index
+  assert.ok(
+    postObsidian.markdown.includes(
+      `([[${relTarget}#^u001|10:00]], [[${relTarget}#^u002|10:01]], [[${relTarget}#^u004|10:03]])`,
+    ),
+  );
+  assert.ok(
+    postObsidian.markdown.includes(
+      `[[${relTarget}#^u003|10:02]], [[${relTarget}#^u004|10:03]]`,
+    ),
+  );
+  assert.ok(
+    postObsidian.markdown.includes(
+      `([[${relTarget}#^u002|10:01]], [[${relTarget}#^u004|10:03]])`,
+    ),
+  );
+
+  // Standalone mode also sorts adjacent citations chronologically
+  const postStandalone = postprocessSummaryMarkdown(
+    '### Summary\nReviewed items ([10:03 ^u004], [10:00 ^u001]).',
+    {
+      transcript,
+      citationStyle: 'standalone',
+      sessionId,
+    },
+  );
+  assert.equal(
+    postStandalone.markdown,
+    '### Summary\nReviewed items ([10:00 ^u001], [10:03 ^u004]).\n',
+  );
+
+  // End-to-end generateMeetingSummary passes minutes into buildSummarizeSystemPrompt
+  const { model, summarizeCalls } = makeDualModeLanguageModel();
+  await generateMeetingSummary({
+    transcript,
+    minutes: zeroDecisionMinutes,
+    model,
+  });
+  assert.equal(summarizeCalls.length, 1);
+  const sysText = summarizeCalls[0].prompt.find((m) => m.role === 'system')?.content || '';
+  assert.match(sysText, /There are NO confirmed decisions in the structured minutes/);
+});
+
+test('postprocessSummaryMarkdown expands double-bracket/hybrid/range citations, repairs malformed links & leaked metadata, strips unbacked Related Context, fabricated ISO dates, hedge decisions, and : — punctuation', () => {
+  const sessionId = 'truth-fix_1794330240000';
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'truth-fix',
+    title: 'Truth Audit Verification',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Utterance one about TICKET-1 rollout.' }, // u001
+      { speaker: 'Sam Lee', timestamp: '10:01:00', text: 'Utterance two proposal for telemetry.' }, // u002
+      { speaker: 'Alex Rivera', timestamp: '10:02:00', text: 'Utterance three proposal detail.' }, // u003
+      { speaker: 'Sam Lee', timestamp: '10:03:00', text: 'Utterance four due by 2026-12-20.' }, // u004
+      { speaker: 'Alex Rivera', timestamp: '10:04:00', text: 'Utterance five intermediate discussion.' }, // u005
+      { speaker: 'Sam Lee', timestamp: '10:05:00', text: 'Utterance six final confirmation.' }, // u006
+    ],
+  });
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+  const zeroDecisionMinutes = {
+    schemaVersion: 'minutes.v1',
+    sessionId,
+    title: 'Truth Audit Verification',
+    transcriptUtterancesSha256: 'c'.repeat(64),
+    model: 'apple:system',
+    chatterMode: 'aside',
+    singleSpeakerWarning: false,
+    verifiedSpeakers: ['Alex Rivera', 'Sam Lee'],
+    sections: [
+      {
+        heading: 'Telemetry',
+        items: [
+          {
+            id: 'm1',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Ship parser by 2026-12-20.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: '2026-12-20',
+            explicitCommitment: true,
+            utteranceIds: ['u004'],
+          },
+        ],
+      },
+    ],
+    unclearSpans: [],
+  };
+
+  const rawMarkdown = [
+    '### Summary',
+    'Double bracket [[^u001, ^u002]] and hybrid [[^u001], [^u003]].',
+    'Short range [^u001-u004] and double-bracket range [[^u001-u004]] and en-dash long range [^u001–u006].',
+    'Malformed links [TICKET-1](u001) and [proposal](u002, u003).',
+    '',
+    '### Decisions',
+    '- No confirmed engineering decisions were made during the call.',
+    '- No formal decisions were made.',
+    '- None made.',
+    '',
+    '### Action Items',
+    '- [ ] **Alex Rivera**: — Follow up on [TICKET-1](u001) (due 2025-06-15) [^u001]',
+    '- [ ] **Sam Lee**: — Confirm parser rollout by 2026-12-20 [^u004]',
+    '- [ ] **Sam Lee**: Review [[Meetings/2025-06-15 Prior Note|Prior Note]] before Friday [^u002]',
+    '- [ ] [action | owner=Alex Rivera | refs=u001] Leaked prefix item with refs=[[Meetings/_artifacts/truth-fix_1794330240000-transcript#^u002|10:01]].',
+    '',
+    '### Key Topics',
+    '#### Leaked Metadata',
+    '- [decision | owner=Sam Lee | refs=u003] Adopted telemetry schema (refs=u002).',
+    '',
+    '### Related Context',
+    '- **background_spec** [[Meetings/Fake-Note|Fake Note]]: Hallucinated context when links is null.',
+  ].join('\n');
+
+  // 1. When links is null
+  const resNullLinks = postprocessSummaryMarkdown(rawMarkdown, {
+    transcript,
+    minutes: zeroDecisionMinutes,
+    links: null,
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  // Double-bracket & hybrid citations formatted cleanly
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `Double bracket [[${relTarget}#^u001|10:00]], [[${relTarget}#^u002|10:01]]`,
+    ),
+  );
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `hybrid [[${relTarget}#^u001|10:00]], [[${relTarget}#^u003|10:02]]`,
+    ),
+  );
+
+  // Range <= 4 turns expanded; range > 4 turns -> sorted [startId, endId] endpoints
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `Short range [[${relTarget}#^u001|10:00]], [[${relTarget}#^u002|10:01]], [[${relTarget}#^u003|10:02]], [[${relTarget}#^u004|10:03]]`,
+    ),
+  );
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `double-bracket range [[${relTarget}#^u001|10:00]], [[${relTarget}#^u002|10:01]], [[${relTarget}#^u003|10:02]], [[${relTarget}#^u004|10:03]]`,
+    ),
+  );
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `en-dash long range [[${relTarget}#^u001|10:00]], [[${relTarget}#^u006|10:05]]`,
+    ),
+  );
+  assert.doesNotMatch(resNullLinks.markdown, /u001[-–]u00[46]/);
+
+  // Malformed citation links converted cleanly keeping label
+  assert.ok(
+    resNullLinks.markdown.includes(`Malformed links TICKET-1 ([[${relTarget}#^u001|10:00]])`),
+  );
+  assert.ok(
+    resNullLinks.markdown.includes(
+      `proposal ([[${relTarget}#^u002|10:01]], [[${relTarget}#^u003|10:02]])`,
+    ),
+  );
+
+  // Leaked metadata stripped cleanly
+  assert.equal(resNullLinks.markdown.includes('[decision |'), false);
+  assert.equal(resNullLinks.markdown.includes('[action |'), false);
+  assert.equal(resNullLinks.markdown.includes('refs='), false);
+  assert.match(resNullLinks.markdown, /^- \[ \] Leaked prefix item with \[\[Meetings\/_artifacts/m);
+  assert.ok(
+    resNullLinks.markdown.includes(`- Adopted telemetry schema ([[${relTarget}#^u002|10:01]]).`),
+  );
+
+  // Hedge decisions stripped & emptied ### Decisions removed
+  assert.equal(resNullLinks.markdown.includes('### Decisions'), false);
+  assert.equal(resNullLinks.markdown.includes('No confirmed'), false);
+  assert.equal(resNullLinks.markdown.includes('No formal decisions'), false);
+  assert.equal(resNullLinks.markdown.includes('None made'), false);
+
+  // Fabricated 2025-06-15 due date stripped, grounded 2026-12-20 kept, wikilink date kept, `: —` collapsed
+  assert.doesNotMatch(resNullLinks.markdown, /due 2025-06-15/);
+  assert.match(
+    resNullLinks.markdown,
+    /^- \[ \] \*\*Alex Rivera\*\*: Follow up on TICKET-1 \(\[\[[^\]]+#\^u001\|10:00\]\]\) \[\[[^\]]+#\^u001\|10:00\]\]$/m,
+  );
+  assert.match(resNullLinks.markdown, /^- \[ \] \*\*Sam Lee\*\*: Confirm parser rollout by 2026-12-20/m);
+  assert.ok(resNullLinks.markdown.includes('[[Meetings/2025-06-15 Prior Note|Prior Note]]'));
+
+  // Hallucinated ### Related Context stripped completely when links is null
+  assert.equal(resNullLinks.markdown.includes('### Related Context'), false);
+  assert.equal(resNullLinks.markdown.includes('Fake-Note'), false);
+
+  // 2. Also stripped when links has empty verified & possibleRelated arrays
+  const resEmptyLinks = postprocessSummaryMarkdown(rawMarkdown, {
+    transcript,
+    minutes: zeroDecisionMinutes,
+    links: {
+      schemaVersion: 'links.v1',
+      sessionId,
+      agent: 'mock',
+      cues: [],
+      verified: [],
+      possibleRelated: [],
+      trace: { steps: 0, toolCalls: 0, rejectedCount: 0, durationMs: 0 },
+    },
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+  assert.equal(resEmptyLinks.markdown.includes('### Related Context'), false);
+});
+
+test('Stage 2 prompts reframe glossary hints, enforce user notes non-attribution, and sample all 24 sections evenly on apple:system', async () => {
+  const {
+    buildSummarizeSystemPrompt,
+    buildSummarizeUserPrompt,
+    parseNoteEmphasis,
+  } = await import('../src/summarize/index.mjs');
+
+  const noteEmphasis = parseNoteEmphasis('- Follow up with **Jordan** on **Option B**');
+  const sysPrompt = buildSummarizeSystemPrompt({
+    preset: 'auto',
+    noteEmphasis,
+    modelSpec: 'apple:system',
+  });
+  assert.match(
+    sysPrompt,
+    /NEVER attribute names, options, or details appearing ONLY in `## Notes` to a transcript speaker or utterance citation; if a note-only point is included, label it `\(from user notes\)` with no utterance citation\./,
+  );
+
+  // Build 24 sections spanning u001..u402, with late-meeting decisions & actions in sections 22-24
+  const sections = [];
+  for (let s = 0; s < 24; s += 1) {
+    const baseU = s * 16 + 1;
+    const uA = `u${String(baseU).padStart(3, '0')}`;
+    const uB = `u${String(baseU + 5).padStart(3, '0')}`;
+    const uC = s === 23 ? 'u402' : `u${String(baseU + 10).padStart(3, '0')}`;
+    const items = [
+      {
+        id: `aside-${s}`,
+        speaker: 'Alex Rivera',
+        modality: 'aside',
+        text: `Casual aside banter in section ${s + 1} that should be omitted first.`,
+        context: null,
+        owner: null,
+        dueText: null,
+        explicitCommitment: null,
+        utteranceIds: [uA],
+      },
+      {
+        id: `stmt-${s}`,
+        speaker: 'Alex Rivera',
+        modality: 'statement',
+        text:
+          `Section ${s + 1} long technical statement covering architecture details, telemetry throughput, and subsystem constraints ` +
+          'with extra narrative context to exceed 180 characters easily across all twenty-four sections of the meeting.',
+        context: 'Verbose context that should be omitted when compacting for apple:system budget',
+        owner: null,
+        dueText: null,
+        explicitCommitment: null,
+        utteranceIds: [uB],
+      },
+    ];
+    if (s === 23) {
+      items.push({
+        id: 'late-dec-24',
+        speaker: 'Sam Lee',
+        modality: 'decision',
+        text: 'Final section 24 decision: freeze the Q4 telemetry release branch tonight.',
+        context: null,
+        owner: 'Sam Lee',
+        dueText: null,
+        explicitCommitment: true,
+        utteranceIds: ['u400'],
+      });
+      items.push({
+        id: 'late-act-24',
+        speaker: 'Alex Rivera',
+        modality: 'action',
+        text: 'Final section 24 action: tag release candidate and notify QA.',
+        context: null,
+        owner: 'Alex Rivera',
+        dueText: 'tonight',
+        explicitCommitment: true,
+        utteranceIds: [uC],
+      });
+    }
+    sections.push({
+      heading: `Section ${s + 1} Topic`,
+      items,
+    });
+  }
+
+  const hugeMinutes = {
+    schemaVersion: 'minutes.v1',
+    sessionId: 'long-call_1794330240000',
+    title: 'Long 24-Section Sync',
+    transcriptUtterancesSha256: 'd'.repeat(64),
+    model: 'apple:system',
+    chatterMode: 'aside',
+    singleSpeakerWarning: false,
+    verifiedSpeakers: ['Alex Rivera', 'Sam Lee'],
+    sections,
+    unclearSpans: [],
+  };
+
+  const userPrompt = buildSummarizeUserPrompt({
+    minutes: hugeMinutes,
+    glossary: {
+      matches: [
+        { canonical: 'Tactical Event Network', abbreviation: 'TEN', matchedSpan: '10', matchSource: 'phonetic' },
+        { canonical: 'Tools Suite', abbreviation: 'TS', matchedSpan: 'tools', matchSource: 'phonetic' },
+        { canonical: 'Port Service', abbreviation: 'PS', matchedSpan: 'ports', matchSource: 'phonetic' },
+        { canonical: 'Spaces Platform', abbreviation: 'SP', matchedSpan: 'spaces', matchSource: 'phonetic' },
+        { canonical: 'Latching Relay', abbreviation: 'LR', matchedSpan: 'latching', matchSource: 'phonetic' },
+        { canonical: 'FastReq Engine', abbreviation: 'FastReq', matchedSpan: 'fast wreck', matchSource: 'phonetic' },
+      ],
+    },
+    noteEmphasis,
+    modelSpec: 'apple:system',
+    systemPromptLength: sysPrompt.length,
+    contextSize: 4096,
+  });
+
+  // 1. Glossary header & common-word/number filtering
+  assert.match(
+    userPrompt,
+    /## Candidate Glossary Hints \(Use ONLY when contextually confirmed — NEVER replace ordinary English words or numbers like '10', 'tools', 'ports', 'spaces', 'latching'\)/,
+  );
+  assert.equal(userPrompt.includes('Tactical Event Network'), false);
+  assert.equal(userPrompt.includes('Tools Suite'), false);
+  assert.equal(userPrompt.includes('Port Service'), false);
+  assert.equal(userPrompt.includes('Spaces Platform'), false);
+  assert.equal(userPrompt.includes('Latching Relay'), false);
+  assert.match(userPrompt, /FastReq Engine/);
+
+  // 2. Total prompt fits within 8500 budget without head-truncating the tail
+  assert.ok(
+    sysPrompt.length + userPrompt.length <= 8500,
+    `Expected total <= 8500, got ${sysPrompt.length + userPrompt.length}`,
+  );
+  assert.equal(userPrompt.includes('... (truncated for context budget)'), false);
+
+  // 3. Asides omitted first, context omitted when tight, late-meeting u400/u402 preserved!
+  assert.equal(userPrompt.includes('Casual aside banter'), false);
+  assert.equal(userPrompt.includes('Verbose context that should be omitted'), false);
+  assert.match(userPrompt, /### Section 1 Topic/);
+  assert.match(userPrompt, /### Section 24 Topic/);
+  assert.match(userPrompt, /refs=u400/);
+  assert.match(userPrompt, /refs=u402/);
+});
+
+test('Stage 2 prompts keep non-English acronyms (Avds/xfd/avcc/avdc), skip US->United States, disambiguate polysemous CI, enforce Key Topics & live-completed rules, and strip Related Context scaffolding', async () => {
+  const { buildSummarizeSystemPrompt, buildSummarizeUserPrompt } = await import(
+    '../src/summarize/index.mjs'
+  );
+
+  const sessionId = 'round2-truth_1794330240000';
+  const transcript = normalizeTranscriptInput(makeSubstantialTranscript(sessionId));
+
+  // 1. System prompt checks
+  const sysPrompt = buildSummarizeSystemPrompt({
+    preset: 'auto',
+    hasLinks: true,
+    modelSpec: 'apple:system',
+    links: {
+      schemaVersion: 'links.v1',
+      sessionId,
+      agent: 'mock',
+      cues: [],
+      verified: [
+        {
+          cueId: null,
+          relation: 'resolves_reference',
+          target: { source: 'vault', id: 'Meetings/Spec.md', title: 'Spec', url: null },
+          evidenceQuote: 'spec note',
+          rationale: 'Clarifies term',
+          utteranceIds: ['u001'],
+        },
+      ],
+      possibleRelated: [
+        {
+          target: { source: 'vault', id: 'Meetings/Old.md', title: 'Old', url: null },
+          rationale: 'Possible context',
+        },
+      ],
+      trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+    },
+  });
+  assert.match(sysPrompt, /Every bullet under `#### Key Topics` MUST include at least one `\[\^u###\]` citation/);
+  assert.match(sysPrompt, /Cross-check later minutes items before emitting any `- \[ \]` task/);
+  assert.match(sysPrompt, /`possibleRelated` items have no transcript utterances — NEVER invent `\[\^u###\]` citations/);
+  assert.match(sysPrompt, /NEVER echo raw `\[resolves_reference\]`, `\[background_spec\]`/);
+
+  // 2. User prompt glossary filtering + US skip + polysemous CI grouping
+  const userPrompt = buildSummarizeUserPrompt({
+    transcript,
+    glossary: {
+      matches: [
+        {
+          canonical: 'Avionics Data Subsystem',
+          abbreviation: 'AVDS',
+          definition: 'Data display subsystem',
+          matchedSpan: 'Avds',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'External Field Display',
+          abbreviation: 'XFD',
+          definition: 'Field display',
+          matchedSpan: 'xfd',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Automated Control Computer',
+          abbreviation: 'AVCC',
+          definition: 'Control compute unit',
+          matchedSpan: 'avcc',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Avionics Data Controller',
+          abbreviation: 'AVDC',
+          definition: 'Controller unit',
+          matchedSpan: 'avdc',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Minimum Allocation Policy',
+          abbreviation: 'MAP',
+          matchedSpan: 'map',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Point of Presence',
+          abbreviation: 'POP',
+          matchedSpan: 'pop',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Minimum Interval Node',
+          abbreviation: 'MIN',
+          matchedSpan: 'min',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Unmanned System',
+          abbreviation: 'US',
+          matchedSpan: 'us',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'United States',
+          abbreviation: 'US',
+          definition: 'Country in North America',
+          matchedSpan: 'US',
+          matchSource: 'exact',
+          utteranceIds: ['u002'],
+        },
+        {
+          canonical: 'Continuous Integration',
+          abbreviation: 'CI',
+          definition: 'Automated build pipeline',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u003'],
+        },
+        {
+          canonical: 'Configuration Index',
+          abbreviation: 'CI',
+          definition: 'Configuration release manifest',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u003'],
+        },
+        {
+          canonical: 'Configuration Item',
+          abbreviation: 'CI',
+          definition: 'Tracked hardware/software item',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u003'],
+        },
+      ],
+    },
+  });
+
+  // Non-English technical acronyms survive
+  assert.match(userPrompt, /"Avds" -> \*\*Avionics Data Subsystem\*\* \(AVDS\)/);
+  assert.match(userPrompt, /"xfd" -> \*\*External Field Display\*\* \(XFD\)/);
+  assert.match(userPrompt, /"avcc" -> \*\*Automated Control Computer\*\* \(AVCC\)/);
+  assert.match(userPrompt, /"avdc" -> \*\*Avionics Data Controller\*\* \(AVDC\)/);
+
+  // Common English lowercase words and 2-letter exact country token stay filtered
+  assert.equal(userPrompt.includes('Minimum Allocation Policy'), false);
+  assert.equal(userPrompt.includes('Point of Presence'), false);
+  assert.equal(userPrompt.includes('Minimum Interval Node'), false);
+  assert.equal(userPrompt.includes('Unmanned System'), false);
+  assert.equal(userPrompt.includes('United States'), false);
+
+  // Polysemous CI grouped into ONE disambiguation bullet
+  assert.ok(
+    userPrompt.includes(
+      '- "CI" -> pick ONLY the meaning matching this meeting\'s context: **Continuous Integration** | **Configuration Index** | **Configuration Item**',
+    ),
+  );
+  assert.equal(userPrompt.includes('"CI" -> **Continuous Integration**'), false);
+
+  // 3. Postprocessor strips [resolves_reference], [background_spec], | evidence: scaffolding in Related Context
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+  const rawWithScaffolding = [
+    '### Summary',
+    'Reviewed parser and CI pipeline ([^u001]).',
+    '',
+    '### Key Topics',
+    '#### CI Pipeline',
+    '- Discussed Continuous Integration checks ([^u003]).',
+    '',
+    '### Related Context',
+    '- [resolves_reference] [[Meetings/2026-11-01 Spec|Spec]] | rationale: Clarifies AVDS acronym | evidence: "avds spec quote"',
+    '- [background_spec] [ENG-99](https://tracker.example.com/browse/ENG-99) — "Tracker" | evidence: "background check"',
+    '- [possible_related] [[Meetings/2026-10-20 Old|Old]]: Related discussion. Evidence: "old quote"',
+  ].join('\n');
+
+  const post = postprocessSummaryMarkdown(rawWithScaffolding, {
+    transcript,
+    relTranscriptTarget: relTarget,
+    sessionId,
+    links: {
+      schemaVersion: 'links.v1',
+      sessionId,
+      agent: 'mock',
+      cues: [],
+      verified: [
+        {
+          cueId: null,
+          relation: 'resolves_reference',
+          target: { source: 'vault', id: 'Meetings/2026-11-01 Spec.md', title: 'Spec', url: null },
+          evidenceQuote: 'avds spec quote',
+          rationale: 'Clarifies AVDS acronym',
+          utteranceIds: ['u001'],
+        },
+        {
+          cueId: null,
+          relation: 'background_spec',
+          target: {
+            source: 'jira',
+            id: 'ENG-99',
+            title: 'Tracker',
+            url: 'https://tracker.example.com/browse/ENG-99',
+          },
+          evidenceQuote: 'background check',
+          rationale: 'Background tracker item',
+          utteranceIds: ['u002'],
+        },
+      ],
+      possibleRelated: [
+        {
+          target: { source: 'vault', id: 'Meetings/2026-10-20 Old', title: 'Old', url: null },
+          rationale: 'Related discussion.',
+        },
+      ],
+      trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+    },
+  });
+
+  assert.equal(post.markdown.includes('[resolves_reference]'), false);
+  assert.equal(post.markdown.includes('[background_spec]'), false);
+  assert.equal(post.markdown.includes('[possible_related]'), false);
+  assert.equal(post.markdown.includes('| evidence:'), false);
+  assert.equal(post.markdown.includes('Evidence:'), false);
+  assert.equal(post.markdown.includes('| rationale:'), false);
+  assert.ok(
+    post.markdown.includes('- [[Meetings/2026-11-01 Spec|Spec]]: Clarifies AVDS acronym'),
+  );
+  assert.ok(
+    post.markdown.includes('- [ENG-99](https://tracker.example.com/browse/ENG-99) — "Tracker"'),
+  );
+  assert.ok(
+    post.markdown.includes('- [[Meetings/2026-10-20 Old|Old]]: Related discussion.'),
+  );
+});
+
+test('postprocessSummaryMarkdown unwraps - [- [ ] ... ] checkboxes, prevents [u310](u310) doubling, strips Evidence with backticks, and rewrites fake URLs for null-url targets', () => {
+  const sessionId = 'round3-truth_1794330240000';
+  const utterances = Array.from({ length: 312 }, (_, i) => ({
+    speaker: i % 2 === 0 ? 'Alex Rivera' : 'Sam Lee',
+    timestamp: `10:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
+    text: `Utterance ${i + 1} covering TICKET-1 and parser state.`,
+  }));
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'round3-truth',
+    title: 'Round 3 Postprocess Verification',
+    utterances,
+  });
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+
+  const rawMarkdown = [
+    '### Summary',
+    'Confirmed parser rollout [u310](u310) and follow-up telemetry check [^u310](u310).',
+    'Combined range check [u311](u310) and invalid [u999](u999).',
+    '',
+    '### Action Items',
+    '- [- [ ] Alex Rivera — Verify TICKET-1 status [u310](u310)]',
+    '- [- [ ] [Sam Lee] — Review [TICKET-1](https://jira.example.com/browse/TICKET-1) before deploy]',
+    '- [ ] Alex Rivera: Inspect `config[0]` array bounds [^u311]',
+    '',
+    '### Related Context',
+    '- [background_spec] [TICKET-1](https://jira.example.com/browse/TICKET-1) | rationale: Referenced during parser sync | evidence: "check `parseConfig()` return value"',
+    '- [prior_decision] [[Meetings/2026-11-01 Spec|Spec]]: Keep schema strict. Evidence: "quoted `code` snippet"',
+    '- [possible_related] [[Meetings/2026-10-20 Old|Old]]: Related discussion (Evidence: "inline `fn()` check")',
+    '- **related** [INVENTED-9](https://jira.example.com/browse/INVENTED-9): Hallucinated placeholder host link',
+  ].join('\n');
+
+  const links = {
+    schemaVersion: 'links.v1',
+    sessionId,
+    agent: 'mock',
+    cues: [],
+    verified: [
+      {
+        cueId: null,
+        relation: 'background_spec',
+        target: {
+          source: 'jira',
+          id: 'TICKET-1',
+          title: 'Parser rollout ticket',
+          url: null,
+          status: 'Open',
+          updatedAt: null,
+        },
+        evidenceQuote: 'check `parseConfig()` return value',
+        rationale: 'Referenced during parser sync',
+        utteranceIds: ['u310'],
+      },
+      {
+        cueId: null,
+        relation: 'prior_decision',
+        target: {
+          source: 'vault',
+          id: 'Meetings/2026-11-01 Spec.md',
+          title: 'Spec',
+          url: null,
+          status: null,
+          updatedAt: null,
+        },
+        evidenceQuote: 'quoted `code` snippet',
+        rationale: 'Keep schema strict.',
+        utteranceIds: ['u311'],
+      },
+    ],
+    possibleRelated: [
+      {
+        target: {
+          source: 'vault',
+          id: 'Meetings/2026-10-20 Old',
+          title: 'Old',
+          url: null,
+        },
+        rationale: 'Related discussion.',
+      },
+    ],
+    trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+  };
+
+  const post = postprocessSummaryMarkdown(rawMarkdown, {
+    transcript,
+    links,
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  // (b) - [- [ ] ... ] unwrapped cleanly including stray trailing `]`, while legitimate `[0]` preserved
+  assert.doesNotMatch(post.markdown, /-\s+\[[^\]]*-\s+\[/);
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] Alex Rivera — Verify TICKET-1 status [[${relTarget}#^u310|10:05:09]]`,
+    ),
+  );
+  assert.ok(post.markdown.includes('- [ ] **Sam Lee**: Review TICKET-1 before deploy'));
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] Alex Rivera: Inspect \`config[0]\` array bounds [[${relTarget}#^u311|10:05:10]]`,
+    ),
+  );
+
+  // (c) [u310](u310) & [^u310](u310) emit single wikilink without doubling
+  assert.ok(
+    post.markdown.includes(
+      `Confirmed parser rollout [[${relTarget}#^u310|10:05:09]] and follow-up telemetry check [[${relTarget}#^u310|10:05:09]].`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `Combined range check [[${relTarget}#^u310|10:05:09]], [[${relTarget}#^u311|10:05:10]] and invalid.`,
+    ),
+  );
+  assert.deepEqual(post.droppedCitations, ['u999']);
+
+  // (d1) Evidence: "..." & | evidence: "..." with embedded backticks stripped cleanly with zero dangling fragments
+  assert.equal(post.markdown.includes('Evidence:'), false);
+  assert.equal(post.markdown.includes('evidence:'), false);
+  assert.equal(post.markdown.includes('parseConfig()'), false);
+  assert.equal(post.markdown.includes('quoted `code` snippet'), false);
+  assert.equal(post.markdown.includes('snippet"'), false);
+  assert.equal(post.markdown.includes('fn()'), false);
+  assert.ok(post.markdown.includes('- TICKET-1: Referenced during parser sync'));
+  assert.ok(post.markdown.includes('- [[Meetings/2026-11-01 Spec|Spec]]: Keep schema strict.'));
+  assert.ok(post.markdown.includes('- [[Meetings/2026-10-20 Old|Old]]: Related discussion'));
+
+  // (d2) Fake/hallucinated *.example.com URLs rewritten cleanly
+  assert.equal(post.markdown.includes('jira.example.com'), false);
+  assert.ok(post.markdown.includes('- **related** INVENTED-9: Hallucinated placeholder host link'));
+});
+
+test('Stage 2 prompts emit owner=unassigned, isolate aside items when chatter!==keep, omit unverified unclearSpans.candidates, and enforce polarity/ownership/glossary rules', async () => {
+  const { buildSummarizeSystemPrompt, buildSummarizeUserPrompt } = await import(
+    '../src/summarize/index.mjs'
+  );
+
+  const sessionId = 'iter5b_1794330240000';
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'iter5b',
+    title: 'Design & Calibration Review',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Good morning everyone, coffee is ready.' }, // u001
+      { speaker: 'Sam Lee', timestamp: '10:01:00', text: 'Someone should audit the retry queue before deploy.' }, // u002
+      { speaker: 'Alex Rivera', timestamp: '10:02:00', text: 'I will update the telemetry schema docs by Friday.' }, // u003
+      { speaker: 'Sam Lee', timestamp: '10:03:00', text: 'Keep ZQX module validation enabled on error paths.' }, // u004
+    ],
+  });
+
+  const minutesAside = {
+    schemaVersion: 'minutes.v1',
+    sessionId,
+    title: 'Design & Calibration Review',
+    transcriptUtterancesSha256: 'e'.repeat(64),
+    model: 'local:default',
+    chatterMode: 'aside',
+    singleSpeakerWarning: false,
+    verifiedSpeakers: ['Alex Rivera', 'Sam Lee'],
+    sections: [
+      {
+        heading: 'Asides',
+        items: [
+          {
+            id: 'm0',
+            speaker: 'Alex Rivera',
+            modality: 'aside',
+            text: 'Alex Rivera mentioned coffee was ready at the start of the call.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+        ],
+      },
+      {
+        heading: 'Retry Queue & Schema',
+        items: [
+          {
+            id: 'm1',
+            speaker: 'Sam Lee',
+            modality: 'action',
+            text: 'Audit the retry queue before deploy.',
+            context: null,
+            owner: null, // unassigned!
+            dueText: null,
+            explicitCommitment: false,
+            utteranceIds: ['u002'],
+          },
+          {
+            id: 'm2',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Update the telemetry schema docs.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: 'Friday',
+            explicitCommitment: true,
+            utteranceIds: ['u003'],
+          },
+          {
+            id: 'm3',
+            speaker: 'Sam Lee',
+            modality: 'decision',
+            text: 'Keep ZQX module validation enabled on error paths.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: true,
+            utteranceIds: ['u004'],
+          },
+        ],
+      },
+    ],
+    unclearSpans: [
+      {
+        raw: 'ZQX module',
+        utteranceId: 'u004',
+        candidates: ['SpeculativeVendorX', 'UnverifiedRadarChip'],
+      },
+    ],
+  };
+
+  // 1. System prompt enforces aside ban, unassigned owner rules, polarity preservation, heading dedup, glossary restraint
+  const sysPrompt = buildSummarizeSystemPrompt({ preset: 'review', minutes: minutesAside });
+  assert.match(sysPrompt, /NEVER emit `aside` items in `### Action Items` or `### Decisions`/);
+  assert.match(sysPrompt, /NEVER invent or promote `speaker=` into a bold Action Item owner when `owner=unassigned`/);
+  assert.match(sysPrompt, /Do NOT emit `suggested` items or third-party\/non-attendee `owner=unassigned` items without commitment as firm `- \[ \]` checkboxes/);
+  assert.match(sysPrompt, /NEVER emit an action item that contradicts a `decision` on the same utterance/);
+  assert.match(sysPrompt, /merge near-duplicate chunk topic headings/i);
+  assert.match(sysPrompt, /preserve conditional polarity \(`error` vs `allow`\)/i);
+  assert.match(sysPrompt, /temporal before\/after ordering/i);
+  assert.match(sysPrompt, /never force an unrelated hardware\/radar expansion onto a mismatched acronym or person's name/i);
+
+  // 2. User prompt (non-Apple and Apple under budget) emits owner=unassigned, strips asides when chatter !== keep, and omits unverified unclearSpans.candidates
+  const linksWithVerifiedRef = {
+    schemaVersion: 'links.v1',
+    sessionId,
+    agent: 'mock',
+    cues: [{ id: 'cue-1', kind: 'unclear_term', text: 'ZQX module', utteranceIds: ['u004'] }],
+    verified: [
+      {
+        cueId: 'cue-1',
+        relation: 'resolves_reference',
+        target: { source: 'vault', id: 'ZQX-Service', title: 'ZQX Queue Service', url: null },
+        evidenceQuote: 'Keep ZQX module validation enabled',
+        rationale: 'Verified internal service name',
+        utteranceIds: ['u004'],
+      },
+    ],
+    possibleRelated: [],
+    trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+  };
+
+  for (const modelSpec of ['local:default', 'apple:system']) {
+    const userPrompt = buildSummarizeUserPrompt({
+      transcript,
+      minutes: minutesAside,
+      links: linksWithVerifiedRef,
+      modelSpec,
+      systemPromptLength: sysPrompt.length,
+    });
+    assert.match(userPrompt, /\[action \| speaker=Sam Lee \| owner=unassigned \| suggested \| refs=u002\]/);
+    assert.match(userPrompt, /\[action \| speaker=Alex Rivera \| owner=Alex Rivera \| due=Friday \| refs=u003\]/);
+    assert.equal(userPrompt.includes('owner=unassigned | refs=u004'), false);
+    assert.equal(userPrompt.includes('coffee was ready'), false);
+    assert.equal(userPrompt.includes('### Asides'), false);
+    assert.equal(userPrompt.includes('## Unclear ASR Spans'), false);
+    assert.equal(userPrompt.includes('candidates='), false);
+    assert.equal(userPrompt.includes('SpeculativeVendorX'), false);
+    assert.equal(userPrompt.includes('UnverifiedRadarChip'), false);
+    assert.match(userPrompt, /ASR clarification: "ZQX module" -> \*\*ZQX-Service \(ZQX Queue Service\)\*\*/);
+  }
+
+  // 3. When chatterMode === 'keep', aside items are preserved
+  const keepPrompt = buildSummarizeUserPrompt({
+    transcript,
+    minutes: { ...minutesAside, chatterMode: 'keep' },
+    modelSpec: 'local:default',
+  });
+  assert.match(keepPrompt, /### Asides/);
+  assert.match(keepPrompt, /coffee was ready/);
+
+  // 4. Orchestrator (runSessionEnrich) passes resolvedPreset to Stage 1 generateMeetingMinutes
+  await withTempDir(async (tmpDir) => {
+    const vaultDir = tmpDir;
+    const meetingsDir = path.join(vaultDir, 'Meetings');
+    const artifactsDir = path.join(meetingsDir, '_artifacts');
+    await fsp.mkdir(path.join(vaultDir, '.obsidian'), { recursive: true });
+    await fsp.mkdir(artifactsDir, { recursive: true });
+
+    const sid = 'preset-stage1_1794330240000';
+    await fsp.writeFile(
+      path.join(artifactsDir, `${sid}-transcript.json`),
+      JSON.stringify(makeSubstantialTranscript(sid), null, 2),
+      'utf8',
+    );
+    const { model, minuteCalls } = makeDualModeLanguageModel();
+    const res = await runSessionEnrich({
+      sessionId: sid,
+      vaultDir,
+      stages: ['minutes', 'summarize'],
+      preset: 'interview',
+      noLink: true,
+      model,
+    });
+    assert.equal(res.status, 'done');
+    assert.equal(minuteCalls.length, 1);
+    const stage1Sys = minuteCalls[0].prompt.find((m) => m.role === 'system')?.content || '';
+    assert.match(stage1Sys, /Preset \(interview\):/);
+  });
+});
+
+test('postprocessSummaryMarkdown unwraps - [- [ ] ] Owner: task and strips [rationale: ...] suffixes in Related Context', () => {
+  const sessionId = 'iter5b-post_1794330240000';
+  const transcript = normalizeTranscriptInput(makeSubstantialTranscript(sessionId));
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+
+  const rawMarkdown = [
+    '### Summary',
+    'Reviewed config bounds and related tickets ([^u001]).',
+    '',
+    '### Action Items',
+    '- [- [ ] ] Alex Rivera: Check `config[0]` bounds [^u001]',
+    '- [- [ ] ] [Sam Lee]: Confirm FastReq rollout [^u003]',
+    '',
+    '### Related Context',
+    '- [background_spec] [[Meetings/2026-11-01 Spec|Spec]]: Clarifies schema rules [rationale: user\'s "check `fn()`" note]',
+    '- [prior_decision] [ENG-77](https://tracker.example.com/browse/ENG-77) | rationale: Prior rollout ticket [rationale: duplicated bracket suffix]',
+  ].join('\n');
+
+  const links = {
+    schemaVersion: 'links.v1',
+    sessionId,
+    agent: 'mock',
+    cues: [],
+    verified: [
+      {
+        cueId: null,
+        relation: 'background_spec',
+        target: { source: 'vault', id: 'Meetings/2026-11-01 Spec.md', title: 'Spec', url: null },
+        evidenceQuote: 'schema rules',
+        rationale: 'Clarifies schema rules',
+        utteranceIds: ['u001'],
+      },
+      {
+        cueId: null,
+        relation: 'prior_decision',
+        target: {
+          source: 'jira',
+          id: 'ENG-77',
+          title: 'ENG-77',
+          url: 'https://tracker.example.com/browse/ENG-77',
+        },
+        evidenceQuote: 'rollout ticket',
+        rationale: 'Prior rollout ticket',
+        utteranceIds: ['u003'],
+      },
+    ],
+    possibleRelated: [],
+    trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+  };
+
+  const post = postprocessSummaryMarkdown(rawMarkdown, {
+    transcript,
+    links,
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  assert.doesNotMatch(post.markdown, /-\s+\[\s*-\s+\[/);
+  assert.doesNotMatch(post.markdown, /-\s+\[\s?\]\s+\]/);
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] Alex Rivera: Check \`config[0]\` bounds [[${relTarget}#^u001|14:50]]`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] **Sam Lee**: Confirm FastReq rollout [[${relTarget}#^u003|14:51]]`,
+    ),
+  );
+
+  assert.equal(post.markdown.includes('[rationale:'), false);
+  assert.equal(post.markdown.includes('fn()'), false);
+  assert.equal(post.markdown.includes('duplicated bracket suffix'), false);
+  assert.ok(post.markdown.includes('- [[Meetings/2026-11-01 Spec|Spec]]: Clarifies schema rules'));
+  assert.ok(
+    post.markdown.includes(
+      '- [ENG-77](https://tracker.example.com/browse/ENG-77): Prior rollout ticket',
+    ),
+  );
+});
+
+test('Iteration 6B: postprocessSummaryMarkdown repairs mismatched [[^u087] / [^u087]] brackets and .: "quote" Related Context artifacts, and Stage 2 prompts enforce non-fabrication & restraint', async () => {
+  const { buildSummarizeSystemPrompt, buildSummarizeUserPrompt } = await import(
+    '../src/summarize/index.mjs'
+  );
+
+  const sessionId = 'iter6b_1794330240000';
+  const utterances = Array.from({ length: 90 }, (_, i) => ({
+    speaker: i % 2 === 0 ? 'Alex Rivera' : 'Sam Lee',
+    timestamp: `10:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
+    text: `Utterance ${i + 1} covering parser rollout and telemetry checks.`,
+  }));
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'iter6b',
+    title: 'Iteration 6B Verification',
+    utterances,
+  });
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+
+  const rawMarkdown = [
+    '### Summary',
+    'Missing closing bracket [[^u087] and extra closing bracket [^u088]] resolved cleanly.',
+    'Multi-ID mismatched [[^u085, ^u086] and [^u089, ^u090]] also resolve, while valid [^u001] and `[^u087]]` stay intact.',
+    `Already valid wikilink [[${relTarget}#^u002|10:00:01]] and page link [[Meetings/Spec|Spec]] stay intact.`,
+    '',
+    '### Action Items',
+    '- [ ] **Alex Rivera**: Verify parser edge cases [[^u087]',
+    '- [ ] **Sam Lee**: Confirm telemetry rollout [^u088]]',
+    '',
+    '### Related Context',
+    '- [background_spec] [[Meetings/2026-11-01 Spec|Spec]]: Prior architecture note.: "quoted artifact"',
+    '- [prior_decision] [[Meetings/2026-11-02 Plan|Plan]]: Keep checks strict? : "embedded `code()` quote"',
+    '- [possible_related] [[Meetings/2026-10-20 Old|Old]]: Historical thread. Evidence: "trailing quote"',
+  ].join('\n');
+
+  const links = {
+    schemaVersion: 'links.v1',
+    sessionId,
+    agent: 'mock',
+    cues: [],
+    verified: [
+      {
+        cueId: null,
+        relation: 'background_spec',
+        target: { source: 'vault', id: 'Meetings/2026-11-01 Spec.md', title: 'Spec', url: null },
+        evidenceQuote: 'quoted artifact',
+        rationale: 'Prior architecture note.',
+        utteranceIds: ['u087'],
+      },
+      {
+        cueId: null,
+        relation: 'prior_decision',
+        target: { source: 'vault', id: 'Meetings/2026-11-02 Plan.md', title: 'Plan', url: null },
+        evidenceQuote: 'embedded `code()` quote',
+        rationale: 'Keep checks strict?',
+        utteranceIds: ['u088'],
+      },
+    ],
+    possibleRelated: [
+      {
+        target: { source: 'vault', id: 'Meetings/2026-10-20 Old', title: 'Old', url: null },
+        rationale: 'Historical thread.',
+      },
+    ],
+    trace: { steps: 1, toolCalls: 0, rejectedCount: 0, durationMs: 1 },
+  };
+
+  const post = postprocessSummaryMarkdown(rawMarkdown, {
+    transcript,
+    links,
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  // Mismatched [[^u087] and [^u088]] resolved cleanly without stray brackets
+  assert.ok(!post.markdown.includes('[[^u087]'));
+  assert.ok(!post.markdown.includes('[^u088]]'));
+  assert.ok(!post.markdown.includes('[[[['));
+  assert.ok(!post.markdown.includes(']]]'));
+  assert.ok(
+    post.markdown.includes(
+      `Missing closing bracket [[${relTarget}#^u087|10:01:26]] and extra closing bracket [[${relTarget}#^u088|10:01:27]] resolved cleanly.`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `Multi-ID mismatched [[${relTarget}#^u085|10:01:24]], [[${relTarget}#^u086|10:01:25]] and [[${relTarget}#^u089|10:01:28]], [[${relTarget}#^u090|10:01:29]] also resolve, while valid [[${relTarget}#^u001|10:00]] and \`[^u087]]\` stay intact.`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `Already valid wikilink [[${relTarget}#^u002|10:00:01]] and page link [[Meetings/Spec|Spec]] stay intact.`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] **Alex Rivera**: Verify parser edge cases [[${relTarget}#^u087|10:01:26]]`,
+    ),
+  );
+  assert.ok(
+    post.markdown.includes(
+      `- [ ] **Sam Lee**: Confirm telemetry rollout [[${relTarget}#^u088|10:01:27]]`,
+    ),
+  );
+
+  // Trailing .: "quote" / ?: "quote" / . Evidence: "quote" artifacts stripped cleanly in Related Context
+  assert.equal(post.markdown.includes('quoted artifact'), false);
+  assert.equal(post.markdown.includes('code()'), false);
+  assert.equal(post.markdown.includes('trailing quote'), false);
+  assert.equal(post.markdown.includes('.:'), false);
+  assert.equal(post.markdown.includes('?:'), false);
+  assert.ok(post.markdown.includes('- [[Meetings/2026-11-01 Spec|Spec]]: Prior architecture note.'));
+  assert.ok(post.markdown.includes('- [[Meetings/2026-11-02 Plan|Plan]]: Keep checks strict?'));
+  assert.ok(post.markdown.includes('- [[Meetings/2026-10-20 Old|Old]]: Historical thread.'));
+
+  // Stage 2 prompt checks: acronym non-fabrication, sense-collision, polarity, deferred tasks, citation restraint
+  const sysPrompt = buildSummarizeSystemPrompt({ preset: 'review' });
+  assert.match(sysPrompt, /1–3 most representative `\[\^u###\]` turns per claim/i);
+  assert.match(sysPrompt, /NEVER invent or guess parenthetical acronym expansions not defined in the transcript or `glossary\.v1`/i);
+  assert.match(sysPrompt, /do NOT invent expansions that contradict `glossary\.v1`/i);
+  assert.match(sysPrompt, /software\/API "servers" vs hardware panels, or readiness reviews vs radar/i);
+  assert.match(sysPrompt, /adjective vs\. verb phrasing/i);
+  assert.match(sysPrompt, /"slow X"` != `"slow down X"/);
+  assert.match(sysPrompt, /keep deferred\/tentative \(`non-MVP` \/ `post-MVP` \/ `suggested`\) items out of committed `- \[ \]` tasks/i);
+
+  const userPrompt = buildSummarizeUserPrompt({
+    transcript,
+    glossary: {
+      matches: [
+        {
+          canonical: 'Fast Request Framework',
+          abbreviation: 'FastReq',
+          matchedSpan: 'fast wreck',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+      ],
+    },
+  });
+  assert.match(userPrompt, /NEVER invent parenthetical acronym expansions not defined in the transcript or `glossary\.v1`/i);
+  assert.match(userPrompt, /software\/API "servers" vs hardware panels, or readiness reviews vs radar/i);
 });

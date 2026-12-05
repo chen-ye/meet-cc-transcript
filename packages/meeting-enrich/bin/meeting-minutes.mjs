@@ -6,7 +6,12 @@ import { pathToFileURL } from 'node:url';
 
 import { loadEnrichConfig } from '../src/config.mjs';
 import { readTranscriptInput } from '../src/input.mjs';
-import { formatEnrichError, generateMeetingMinutes, writeFileAtomic } from '../src/minutes/index.mjs';
+import {
+  formatEnrichError,
+  generateMeetingMinutes,
+  normalizeSummarizePreset,
+  writeFileAtomic,
+} from '../src/minutes/index.mjs';
 import { CalendarV1Schema } from '../src/schemas/calendar.mjs';
 import { GlossaryV1Schema } from '../src/schemas/glossary.mjs';
 import { MinutesChatterModeSchema } from '../src/schemas/minutes.mjs';
@@ -25,6 +30,7 @@ Options:
   --glossary <file>              Optional glossary.v1.json for per-chunk term hints
   --notes-file <md>              Optional user notes markdown file for focus weighting
   --model <provider:model>       Model spec (e.g. "local:default", "apple:system", "google:gemini-2.5-flash")
+  --preset <name>                Meeting preset: auto | standup | 1on1 | review | interview (default: auto)
   --chatter <aside|omit|keep>    Chatter handling policy (default: aside)
   --citation-style <style>       Citation format: auto | obsidian | standalone (default: auto)
   --obsidian-root <dir>          Vault root directory for vault-relative wikilink citations
@@ -58,6 +64,7 @@ export function parseCliArgs(argv) {
     glossaryPath: '',
     notesFilePath: '',
     modelSpec: '',
+    preset: '',
     chatter: '',
     citationStyle: 'auto',
     obsidianRoot: '',
@@ -87,6 +94,9 @@ export function parseCliArgs(argv) {
       i += 1;
     } else if (arg === '--model') {
       opts.modelSpec = requireNextArg(argv, i, arg).trim();
+      i += 1;
+    } else if (arg === '--preset') {
+      opts.preset = normalizeSummarizePreset(requireNextArg(argv, i, arg));
       i += 1;
     } else if (arg === '--chatter') {
       const val = requireNextArg(argv, i, arg).trim();
@@ -193,6 +203,7 @@ export async function runMeetingMinutesCli(
     modelSpec: opts.modelSpec,
     registry,
     chatter: opts.chatter || undefined,
+    preset: opts.preset || undefined,
     chunkChars: opts.chunkChars,
     citationStyle: opts.citationStyle,
     obsidianRoot,

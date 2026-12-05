@@ -316,6 +316,7 @@ export async function generateMeetingSummary({
     relTranscriptTarget: effectiveRelTranscript,
     hasLinks,
     links,
+    minutes,
     modelSpec: modelLabel,
   });
 

@@ -42,6 +42,8 @@ export {
   generateMeetingMinutes,
 } from './extract.mjs';
 
+export { VALID_SUMMARIZE_PRESETS, normalizeSummarizePreset } from '../summarize/prompts.mjs';
+
 export async function writeFileAtomic(targetPath, content) {
   const absPath = path.resolve(targetPath);
   await fsp.mkdir(path.dirname(absPath), { recursive: true });

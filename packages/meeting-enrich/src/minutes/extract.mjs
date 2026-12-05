@@ -1,12 +1,13 @@
 import { Output, generateText } from 'ai';
 import { DEFAULT_LOCAL_MODEL, normalizeEnrichConfig } from '../config.mjs';
+import { formatSafeGlossaryHintLines } from '../glossary/hints.mjs';
 import { normalizeTranscriptInput } from '../input.mjs';
 import { createMeetingProviderRegistry, resolveRegistryModel } from '../providers/registry.mjs';
 import { formatEnrichError, wrapEnrichError } from '../providers/errors.mjs';
 import { MinutesChatterModeSchema, MinutesChunkOutputSchema } from '../schemas/minutes.mjs';
-import { resolveAppleMaxPromptChars } from '../summarize/prompts.mjs';
+import { normalizeSummarizePreset, resolveAppleMaxPromptChars } from '../summarize/prompts.mjs';
 import { chunkNormalizedTurns, filterGlossaryForChunk, formatTurnForPrompt } from './chunker.mjs';
-import { normalizeTurns } from './normalize.mjs';
+import { countWords, normalizeTurns } from './normalize.mjs';
 import { renderMinutesMarkdown } from './render.mjs';
 import { buildParticipantCatalog, verifyMinutes } from './verify.mjs';
 
@@ -49,8 +50,6 @@ function chatterInstruction(chatterMode) {
   }
   return 'Chatter policy (aside): Include off-topic banter, greetings, or audio checks only as items with modality "aside" (e.g. under an "Asides" heading), keeping main sections substantive.';
 }
-
-const APPLE_MAX_MINUTES_NOTES_CHARS = 1500;
 
 const RECOVERABLE_CHUNK_ERROR_CODES = new Set([
   'GUARDRAIL_VIOLATION',
@@ -111,6 +110,19 @@ function collectTurnUtteranceIds(turns) {
   return ids;
 }
 
+function countTurnWords(turn) {
+  return typeof turn?.wordCount === 'number' ? turn.wordCount : countWords(turn?.text || '');
+}
+
+function countChunkNonBackchannelWords(subChunk) {
+  let words = 0;
+  for (const t of subChunk.turns || []) {
+    if (t?.isBackchannel) continue;
+    words += countTurnWords(t);
+  }
+  return words;
+}
+
 function buildSubChunk(baseChunk, turns, overlapTurns, glossarySource) {
   const sub = {
     chunkIndex: baseChunk.chunkIndex,
@@ -139,12 +151,45 @@ function truncateMinutesText(text, maxChars) {
   return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
 }
 
+const BANTER_HEADING_RE =
+  /^(?:asides?|banter|small\s*talk|chit[- ]?chat|casual(?:\s+(?:chat|banter|conversation))?|opening(?:\s+(?:banter|chat|remarks|check[- ]?in))?|greetings?|audio(?:\s*\/\s*mic)?\s*checks?|mic\s*checks?|off[- ]?topic|icebreakers?)(?:\s*[&/,+-]\s*(?:asides?|banter|small\s*talk|greetings?|logistics|audio\s*checks?|casual\s*chat))*$/i;
+
+function isBanterHeading(heading) {
+  if (typeof heading !== 'string') return true;
+  const trimmed = heading.trim();
+  if (!trimmed) return true;
+  return BANTER_HEADING_RE.test(trimmed);
+}
+
+const MAX_REFERENCE_HEADINGS = 5;
+const MIN_SUBSTANTIVE_CHUNK_WORDS = 40;
+const EMPTY_CHUNK_RETRY_INSTRUCTION =
+  'Extract the key technical statements, questions, or decisions from these turns and cite exact [u###] IDs present in this chunk.';
+
+const HEADING_DIVERSITY_INSTRUCTION =
+  'Create a concise, accurate section heading for the actual topic in THIS chunk; reuse a prior heading ONLY when continuing that exact topic—never file unrelated technical topics under an earlier banter heading.';
+
+const MINUTES_PRESET_GUIDANCE = Object.freeze({
+  auto:
+    'Preset (auto): Extract substantive statements including mentoring/process coaching blocks, strategic/architectural rationale monologues, scheduled follow-up milestones, and team/ownership rosters — do NOT silently skip multi-minute contiguous blocks in chunks.',
+  standup:
+    'Preset (standup): Emphasize per-person status updates, active blockers, dependencies, and immediate next-day priorities.',
+  '1on1':
+    'Preset (1on1): Extract mentoring/process coaching blocks, feedback, strategic/architectural rationale monologues, career/support threads, scheduled follow-up milestones, and team/ownership rosters — do NOT silently skip multi-minute contiguous blocks in chunks. Keep multi-turn architectural divergence critiques as their own "statement" items rather than folding them into preceding hardware bullets.',
+  review:
+    'Preset (review): Explicitly capture decision/failover criteria, architecture and naming trade-offs, risks/objections, and design questions together with their answers.',
+  interview:
+    'Preset (interview): Explicitly extract candidate negative signals, uncertainty/hedging (e.g. "I\'m not too sure", "just slightly"), incorrect technical assumptions, how candidates justify design choices (noting arbitrary or hard-coded heuristics and gaps exposed when probed), and interviewer hints alongside demonstrated candidate strengths; compress extended interviewer side-anecdotes into brief context statements.',
+});
+
 export function buildMinutesSystemPrompt({
   chatterMode = 'aside',
+  preset = 'auto',
   userNotes = '',
   modelSpec = '',
 } = {}) {
   const isApple = typeof modelSpec === 'string' && modelSpec.toLowerCase().startsWith('apple:');
+  const normalizedPreset = normalizeSummarizePreset(preset);
   const parts = [
     'You extract structured, strictly grounded meeting minutes from a transcript chunk.',
     '',
@@ -152,26 +197,26 @@ export function buildMinutesSystemPrompt({
     '1. Extract items ONLY from the PRIMARY TRANSCRIPT TURNS section. Use PRIOR CONTEXT only to understand pronouns or interrupted sentences; do not re-extract items from Prior Context.',
     '2. Preserve epistemic modality accurately for every item:',
     '   - "decision": an explicit agreement or choice made by participants.',
-    '   - "action": a concrete task or follow-up. Set explicitCommitment to true only when the owner explicitly agreed/committed, false when merely suggested, or null if unclear. Set owner only to a known participant name (or null) and dueText only if explicitly mentioned (or null).',
+    '   - "action": a concrete future task or follow-up that still needs to be done. EXCLUDE tasks already completed live on the call (e.g. "I booked it", "I already merged it") and rhetorical complaints/questions (e.g. "How do I disable...?"). Do NOT emit committed actions (explicitCommitment: true) for third-party/non-attendee mentions without participant agreement, directives or one-sided suggestions where the named person pivots without confirming, declines, or gives no verbal acceptance (use "proposal" or explicitCommitment: false, NEVER true), vague closing sign-off reiterations (e.g. "I\'ll send you those things" — use "statement" or explicitCommitment: false), or items whose commitment verb sits inside an unclearSpans garble or carries deferral qualifiers ("non-MVP", "post-MVP", "follow-up might" — preserve the deferral qualifier verbatim in item.text and set explicitCommitment: false). Set explicitCommitment to true only when the owner explicitly agreed/committed, false when merely suggested/deferred, or null if unclear. Set owner strictly to the person who will execute the task (NOT a speaker telling someone else what "you\'d have to do"), using a known participant name or null, and dueText only if explicitly mentioned (or null).',
     '   - "proposal": a suggested option or idea not yet decided.',
     '   - "open_question": an unresolved question or open blocker.',
-    '   - "statement": a factual update, status report, or technical explanation.',
+    '   - "statement": a factual update, status report, technical/strategic rationale, mentoring/coaching point, scheduled follow-up milestone, team/ownership roster, or live completion reported during the call (e.g. "I booked a meeting", "I just merged it", "I found the script") so downstream synthesis knows earlier tasks are already done.',
     '   - "aside": brief non-substantive banter, greetings, or logistics.',
     `3. ${chatterInstruction(chatterMode)}`,
-    '4. Grounding & provenance: Every item MUST cite one or more exact utterance IDs (e.g. ["u012"]) from Primary Transcript Turns in utteranceIds. Never invent or guess utterance IDs, speaker names, or action owners. Use null for speaker/owner/context/dueText/explicitCommitment when unknown.',
-    '5. Unclear terms: Do NOT guess unfamiliar acronyms, technical jargon, or garbled proper nouns unless clarified in Chunk Glossary Hints. Preserve uncertain spans in unclearSpans ({ raw, utteranceId, candidates }).',
-    '6. Every object property in the schema is required (use null rather than omitting nullable fields).',
+    '4. Prose & fields: Write every item.text as crisp, complete third-person prose (NO raw "um"/"uh" fillers, stammers, false starts, or broken sentence fragments). Set context to null unless adding genuinely distinct precedent or constraint (NEVER duplicate or paraphrase item.text). Set owner ONLY on "action", "proposal", or "decision" items; owner MUST be null on "statement", "open_question", and "aside" items.',
+    '5. Grounding & provenance: Every item MUST cite one or more exact utterance IDs (e.g. ["u012"]) from Primary Transcript Turns in utteranceIds. When extracting from a stitched multi-ID turn (e.g. [u224,u226]), include ALL constituent IDs (["u224", "u226"]) that support the item. Never invent or guess utterance IDs, speaker names, or action owners. Use null for speaker/owner/context/dueText/explicitCommitment when unknown.',
+    '6. Unclear terms & ASR anomalies: NEVER write unverified repository slugs, company/vendor names, or invented acronym expansions into item.text (e.g., never convert garbled speech into an invented `*-software` repo slug, guessed database/company brand, or fabricated full name for an undefined acronym) unless explicitly clarified in Chunk Glossary Hints. Preserve the spoken/uncertain phrase verbatim in item.text (or describe generically) rather than silently adopting speculative guesses from unclearSpans.candidates, and put speculative candidates ONLY in unclearSpans ({ raw, utteranceId, candidates }). Also do not literalize paradoxical ASR splits when adjacent turns confirm the intended word (e.g. "non-board" when context confirms "onboard").',
+    '7. Every object property in the schema is required (use null rather than omitting nullable fields).',
+    `8. ${MINUTES_PRESET_GUIDANCE[normalizedPreset]}`,
   ];
 
-  if (userNotes && userNotes.trim()) {
-    const notesText = isApple
-      ? truncateMinutesText(userNotes.trim(), APPLE_MAX_MINUTES_NOTES_CHARS)
-      : userNotes.trim();
+  // Keep userNotes strictly in Stage 2 for apple:system so Stage 1 cannot copy notes into minutes.json with fake citations.
+  if (!isApple && userNotes && userNotes.trim()) {
     parts.push(
       '',
       'User Notes (Focus Weighting):',
       'Give higher attention and detail to topics, questions, and terms emphasized in these user notes, while keeping all extracted items strictly grounded in the transcript:',
-      notesText,
+      userNotes.trim(),
     );
   }
 
@@ -186,7 +231,9 @@ function formatMinutesChunkPromptLines(
     existingHeadings = [],
     includeOverlap = true,
     includeGlossary = true,
+    includeHeadingInstruction = true,
     maxGlossaryMatches = Infinity,
+    retryInstruction = '',
   } = {},
 ) {
   const lines = [
@@ -194,20 +241,34 @@ function formatMinutesChunkPromptLines(
     `Known Speakers & Attendees: ${participants.length > 0 ? participants.join(', ') : '(none)'}`,
   ];
 
-  if (includeGlossary && Array.isArray(chunk.glossaryMatches) && chunk.glossaryMatches.length > 0) {
-    lines.push('', 'Chunk Glossary Hints:');
-    for (const m of chunk.glossaryMatches.slice(0, maxGlossaryMatches)) {
-      const abbr = m.abbreviation ? ` (${m.abbreviation})` : '';
-      const def = m.definition ? `: ${m.definition}` : '';
-      const ids = Array.isArray(m.utteranceIds) && m.utteranceIds.length > 0 ? m.utteranceIds.join(',') : '';
-      lines.push(
-        `- ${m.canonical}${abbr}${def} [matched "${m.matchedSpan}"${ids ? ` at ${ids}` : ''}]`,
-      );
-    }
+  const safeGlossaryHintLines = includeGlossary
+    ? formatSafeGlossaryHintLines({ matches: chunk.glossaryMatches }, [], {
+        maxGlossaryLines: maxGlossaryMatches,
+      })
+    : [];
+  if (safeGlossaryHintLines.length > 0) {
+    lines.push('', 'Chunk Glossary Hints:', ...safeGlossaryHintLines);
   }
 
-  if (existingHeadings.length > 0) {
-    lines.push('', `Existing Section Headings (reuse when fitting): ${existingHeadings.join(', ')}`);
+  const referenceHeadings = (Array.isArray(existingHeadings) ? existingHeadings : [])
+    .map((h) => (typeof h === 'string' ? h.trim() : ''))
+    .filter((h) => h && !isBanterHeading(h))
+    .slice(-MAX_REFERENCE_HEADINGS);
+
+  if (referenceHeadings.length > 0) {
+    lines.push(
+      '',
+      `Existing Section Headings (optional reference hints only): ${referenceHeadings.join(', ')}`,
+    );
+    if (includeHeadingInstruction) {
+      lines.push(HEADING_DIVERSITY_INSTRUCTION);
+    }
+  } else if (includeHeadingInstruction) {
+    lines.push('', HEADING_DIVERSITY_INSTRUCTION);
+  }
+
+  if (typeof retryInstruction === 'string' && retryInstruction.trim()) {
+    lines.push('', `Focus Instruction: ${retryInstruction.trim()}`);
   }
 
   if (includeOverlap && Array.isArray(chunk.overlapTurns) && chunk.overlapTurns.length > 0) {
@@ -230,7 +291,14 @@ function formatMinutesChunkPromptLines(
 
 export function buildMinutesChunkPrompt(
   chunk,
-  { title = 'Untitled Meeting', participants = [], existingHeadings = [], maxPromptChars = Infinity } = {},
+  {
+    title = 'Untitled Meeting',
+    participants = [],
+    existingHeadings = [],
+    maxPromptChars = Infinity,
+    includeHeadingInstruction = true,
+    retryInstruction = '',
+  } = {},
 ) {
   let rendered = formatMinutesChunkPromptLines(chunk, {
     title,
@@ -238,6 +306,8 @@ export function buildMinutesChunkPrompt(
     existingHeadings,
     includeOverlap: true,
     includeGlossary: true,
+    includeHeadingInstruction,
+    retryInstruction,
   });
   if (!Number.isFinite(maxPromptChars) || rendered.length <= maxPromptChars) {
     return rendered;
@@ -249,7 +319,9 @@ export function buildMinutesChunkPrompt(
     existingHeadings,
     includeOverlap: false,
     includeGlossary: true,
+    includeHeadingInstruction,
     maxGlossaryMatches: 8,
+    retryInstruction,
   });
   if (rendered.length <= maxPromptChars) {
     return rendered;
@@ -258,9 +330,11 @@ export function buildMinutesChunkPrompt(
   rendered = formatMinutesChunkPromptLines(chunk, {
     title,
     participants,
-    existingHeadings: existingHeadings.slice(-8),
+    existingHeadings: [],
     includeOverlap: false,
     includeGlossary: false,
+    includeHeadingInstruction: false,
+    retryInstruction,
   });
   if (rendered.length <= maxPromptChars) {
     return rendered;
@@ -303,6 +377,7 @@ export async function generateMeetingMinutes({
   registry = null,
   providerOptions = {},
   chatter,
+  preset,
   temperature,
   contextSize,
   chunkChars,
@@ -334,6 +409,7 @@ export async function generateMeetingMinutes({
   const chatterMode = MinutesChatterModeSchema.parse(
     chatter || config.minutes?.chatter || 'aside',
   );
+  const resolvedPreset = normalizeSummarizePreset(preset || config.summarize?.preset || 'auto');
   const resolvedTemperature =
     typeof temperature === 'number' && Number.isFinite(temperature)
       ? temperature
@@ -364,7 +440,7 @@ export async function generateMeetingMinutes({
     }
   }
 
-  const normalizedNotes = extractUserNotesText(userNotes);
+  const normalizedNotes = isApple ? '' : extractUserNotesText(userNotes);
   const stage0 = normalizeTurns(transcript, { maxWordsPerTurn });
   const chunks = chunkNormalizedTurns(stage0.turns, {
     modelSpec: modelLabel,
@@ -377,6 +453,7 @@ export async function generateMeetingMinutes({
   const catalog = buildParticipantCatalog(transcript, calendar);
   const systemPrompt = buildMinutesSystemPrompt({
     chatterMode,
+    preset: resolvedPreset,
     userNotes: normalizedNotes,
     modelSpec: modelLabel,
   });
@@ -392,7 +469,10 @@ export async function generateMeetingMinutes({
   const warnings = [];
   let skippedTurnCount = 0;
 
-  async function invokeSubChunk(subChunk, { maxHeadings = Infinity, includeGlossary = true } = {}) {
+  async function invokeSubChunk(
+    subChunk,
+    { maxHeadings = Infinity, includeGlossary = true, retryInstruction = '' } = {},
+  ) {
     const promptChunk = includeGlossary ? subChunk : { ...subChunk, glossaryMatches: [] };
     const headingsArg = Number.isFinite(maxHeadings)
       ? existingHeadings.slice(-maxHeadings)
@@ -402,6 +482,8 @@ export async function generateMeetingMinutes({
       participants: catalog.allKnownNames,
       existingHeadings: headingsArg,
       maxPromptChars,
+      includeHeadingInstruction: maxHeadings !== 0,
+      retryInstruction,
     });
 
     const result = await generateTextImpl({
@@ -424,17 +506,14 @@ export async function generateMeetingMinutes({
     return MinutesChunkOutputSchema.parse(result.output);
   }
 
-  function applyChunkOutput(output, subChunk) {
+  function prepareChunkOutput(output, subChunk) {
     const primarySet = new Set(subChunk.primaryUtteranceIds);
     const overlapSet = new Set(subChunk.overlapUtteranceIds);
+    const sections = [];
+    const headingCandidates = [];
+    const unclearSpans = [];
 
     for (const sec of output.sections) {
-      const heading = sec.heading.trim();
-      if (heading && !seenHeadingKeys.has(heading.toLowerCase())) {
-        seenHeadingKeys.add(heading.toLowerCase());
-        existingHeadings.push(heading);
-      }
-
       const filteredItems = (sec.items || []).filter((item) => {
         const ids = Array.isArray(item.utteranceIds) ? item.utteranceIds : [];
         if (ids.length === 0) return true; // Let verifier inspect/drop
@@ -442,8 +521,14 @@ export async function generateMeetingMinutes({
         return !isOverlapOnly;
       });
 
+      const heading = sec.heading.trim();
+      const hasSubstantiveItem = filteredItems.some((item) => item?.modality !== 'aside');
+      if (heading && hasSubstantiveItem && !isBanterHeading(heading)) {
+        headingCandidates.push(heading);
+      }
+
       if (filteredItems.length > 0) {
-        rawSections.push({
+        sections.push({
           heading: sec.heading,
           items: filteredItems,
         });
@@ -454,9 +539,108 @@ export async function generateMeetingMinutes({
       const isOverlapOnly =
         span.utteranceId && overlapSet.has(span.utteranceId) && !primarySet.has(span.utteranceId);
       if (!isOverlapOnly) {
-        rawUnclearSpans.push(span);
+        unclearSpans.push(span);
       }
     }
+
+    return { sections, headingCandidates, unclearSpans };
+  }
+
+  function countVerifiedChunkItems(sections) {
+    if (!Array.isArray(sections) || sections.length === 0) return 0;
+    const verified = verifyMinutes({
+      rawSections: sections,
+      rawUnclearSpans: [],
+      transcript,
+      normalizedTurns: stage0.turns,
+      calendar,
+      model: modelLabel,
+      chatterMode,
+    });
+    let total = 0;
+    for (const sec of verified.sections) {
+      total += sec.items.length;
+    }
+    return total;
+  }
+
+  function commitChunkOutput(prepared) {
+    for (const heading of prepared.headingCandidates) {
+      const key = heading.toLowerCase();
+      if (!seenHeadingKeys.has(key)) {
+        seenHeadingKeys.add(key);
+        existingHeadings.push(heading);
+      }
+    }
+    for (const sec of prepared.sections) {
+      rawSections.push(sec);
+    }
+    for (const span of prepared.unclearSpans) {
+      rawUnclearSpans.push(span);
+    }
+  }
+
+  async function runChunkWithEmptyRecovery(targetChunk, invokeOpts = {}) {
+    const output = await invokeSubChunk(targetChunk, invokeOpts);
+    const prepared = prepareChunkOutput(output, targetChunk);
+    const verifiedCount = countVerifiedChunkItems(prepared.sections);
+    const nonBackchannelWords = countChunkNonBackchannelWords(targetChunk);
+
+    if (verifiedCount > 0 || nonBackchannelWords < MIN_SUBSTANTIVE_CHUNK_WORDS) {
+      commitChunkOutput(prepared);
+      return;
+    }
+
+    const glossarySource =
+      glossary ||
+      (targetChunk.glossaryMatches?.length > 0
+        ? { matches: targetChunk.glossaryMatches }
+        : null);
+    const retryChunk =
+      targetChunk.overlapTurns.length > 0
+        ? buildSubChunk(targetChunk, targetChunk.turns, [], glossarySource)
+        : targetChunk;
+
+    let retryPrepared = null;
+    let retryVerifiedCount = 0;
+    try {
+      const retryOutput = await invokeSubChunk(retryChunk, {
+        maxHeadings: 0,
+        includeGlossary: invokeOpts.includeGlossary !== false,
+        retryInstruction: EMPTY_CHUNK_RETRY_INSTRUCTION,
+      });
+      retryPrepared = prepareChunkOutput(retryOutput, retryChunk);
+      retryVerifiedCount = countVerifiedChunkItems(retryPrepared.sections);
+    } catch (retryErr) {
+      const retryClassified = classifyRecoverableChunkError(retryErr);
+      if (!retryClassified) {
+        throw retryErr;
+      }
+    }
+
+    if (retryVerifiedCount > 0) {
+      commitChunkOutput(retryPrepared);
+      return;
+    }
+
+    commitChunkOutput(retryPrepared || prepared);
+    const utteranceIds = [...targetChunk.primaryUtteranceIds];
+    const warning = {
+      chunkIndex: targetChunk.chunkIndex,
+      utteranceIds,
+      reason: 'empty_substantive_chunk',
+      message: `Substantive chunk ${targetChunk.chunkIndex + 1}/${chunks.length} (${utteranceIds.join(', ') || '(unknown)'}) yielded 0 valid items after retry (${nonBackchannelWords} non-backchannel words)`,
+    };
+    warnings.push(warning);
+    onProgress?.({
+      stage: 'warning',
+      chunkIndex: targetChunk.chunkIndex,
+      totalChunks: chunks.length,
+      turnCount: targetChunk.turns.length,
+      glossaryHintCount: targetChunk.glossaryMatches.length,
+      warning,
+      message: warning.message,
+    });
   }
 
   async function extractSubChunkResilient(subChunk) {
@@ -465,8 +649,7 @@ export async function generateMeetingMinutes({
     let classified = null;
 
     try {
-      const output = await invokeSubChunk(activeSubChunk);
-      applyChunkOutput(output, activeSubChunk);
+      await runChunkWithEmptyRecovery(activeSubChunk);
       return;
     } catch (err) {
       classified = classifyRecoverableChunkError(err);
@@ -489,8 +672,7 @@ export async function generateMeetingMinutes({
     if (activeSubChunk.overlapTurns.length > 0) {
       activeSubChunk = buildSubChunk(activeSubChunk, activeSubChunk.turns, [], glossarySource);
       try {
-        const output = await invokeSubChunk(activeSubChunk);
-        applyChunkOutput(output, activeSubChunk);
+        await runChunkWithEmptyRecovery(activeSubChunk);
         return;
       } catch (retryErr) {
         const retryClassified = classifyRecoverableChunkError(retryErr);
@@ -542,11 +724,10 @@ export async function generateMeetingMinutes({
         };
         const truncatedSubChunk = buildSubChunk(activeSubChunk, [truncatedTurn], [], null);
         try {
-          const output = await invokeSubChunk(truncatedSubChunk, {
+          await runChunkWithEmptyRecovery(truncatedSubChunk, {
             maxHeadings: 0,
             includeGlossary: false,
           });
-          applyChunkOutput(output, truncatedSubChunk);
           return;
         } catch (truncErr) {
           const truncClassified = classifyRecoverableChunkError(truncErr);
@@ -599,6 +780,7 @@ export async function generateMeetingMinutes({
     rawSections,
     rawUnclearSpans,
     transcript,
+    normalizedTurns: stage0.turns,
     calendar,
     model: modelLabel,
     chatterMode,
@@ -626,6 +808,7 @@ export async function generateMeetingMinutes({
       warningCount: warnings.length,
       model: modelLabel,
       chatterMode,
+      preset: resolvedPreset,
     },
   };
 }

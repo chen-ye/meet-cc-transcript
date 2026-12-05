@@ -16,6 +16,8 @@ import {
   buildOrLoadGlossaryIndex,
   expandTermVariants,
   extractCalendarTerms,
+  filterSafeGlossaryMatches,
+  formatSafeGlossaryHintLines,
   learnConfusionPair,
   matchTranscriptGlossary,
   panphonSimilarity,
@@ -646,4 +648,841 @@ test('short all-caps acronyms ignore lowercase/title-case common words while pre
     );
     assert.equal(pairRes.matches[0]?.matchSource, 'confusion-pair');
   });
+});
+
+test('glossary signal-to-noise overhaul: blocks redacted profanity, prose initialisms, common words, cross-acronyms; preserves OOV acronyms & phonetic corrections', async () => {
+  await withTempDir(async (dir) => {
+    const pairsPath = path.join(dir, 'confusion-pairs.json');
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'Frame Pointer', abbreviation: 'FP', definition: 'Stack pointer' },
+            { canonical: 'Integrated Circuit', abbreviation: 'IC', definition: 'Hardware chip' },
+            { canonical: 'Upper Control', abbreviation: 'UC', definition: 'Control loop' },
+            { canonical: 'Normal Output', abbreviation: 'NO', definition: 'Nominal mode' },
+            { canonical: 'Identifier', abbreviation: 'ID', definition: 'Unique key' },
+            { canonical: 'Control Flow', abbreviation: 'CF', definition: 'Branching' },
+            { canonical: 'Interface', abbreviation: 'IF', definition: 'Boundary' },
+            { canonical: 'Target Code', abbreviation: 'TC', definition: 'Compiled output' },
+            { canonical: 'Service Interface Data', abbreviation: 'SIDA', definition: 'Data bus' },
+            { canonical: 'Universal Async Receiver', abbreviation: 'UART', definition: 'Serial bus' },
+            { canonical: 'User Interface', abbreviation: 'UI', definition: 'Display layer' },
+            { canonical: 'Active Service Area', abbreviation: 'ASA', definition: 'Region' },
+            { canonical: 'Primary Interface', abbreviation: 'PI', definition: 'Main port' },
+            { canonical: 'Control Device', abbreviation: 'CD', definition: 'Device node' },
+            { canonical: 'Access Control', abbreviation: 'AC', definition: 'Auth policy' },
+            { canonical: 'Query Format Descriptor', abbreviation: 'QFD', definition: 'Query spec' },
+            { canonical: 'Command and Control', abbreviation: 'C2', definition: 'Operator link' },
+            { canonical: 'SDK', abbreviation: 'SDK', definition: 'Software Development Kit' },
+            { canonical: 'Plan', abbreviation: 'PLN', definition: 'Execution plan' },
+            { canonical: 'Start', abbreviation: 'STRT', definition: 'Startup step' },
+            { canonical: 'Standing', abbreviation: 'STND', definition: 'Standing item' },
+            { canonical: 'Position', abbreviation: 'POS', definition: 'Location state' },
+            { canonical: 'Server', abbreviation: 'SRV', definition: 'Host service' },
+            { canonical: 'Load', abbreviation: 'LOAD', definition: 'System load' },
+            { canonical: 'Async', abbreviation: 'ASNC', definition: 'Asynchronous mode' },
+            { canonical: 'Data Store', abbreviation: 'DS', definition: 'Storage engine' },
+            { canonical: 'Low Latency Radio', abbreviation: 'LLR', definition: 'Radio link' },
+            { canonical: 'Digital Signal Processor', abbreviation: 'DSP', definition: 'Signal chip' },
+            { canonical: 'Transient Input Adapter', abbreviation: 'TIA', definition: 'Input adapter' },
+            { canonical: 'Remote Console', abbreviation: 'RC', definition: 'Remote shell' },
+            { canonical: 'Application Binary Interface', abbreviation: 'ABI', definition: 'Binary ABI' },
+            { canonical: 'Transmitter', abbreviation: 'TX', definition: 'Radio TX' },
+            { canonical: 'Base Registry', abbreviation: 'BR', definition: 'Registry' },
+            { canonical: 'Service Index', abbreviation: 'SI', definition: 'Index' },
+            { canonical: 'XPDK', abbreviation: 'XPDK', definition: 'Synthetic OOV 1' },
+            { canonical: 'ZMQT', abbreviation: 'ZMQT', definition: 'Synthetic OOV 2' },
+            { canonical: 'BVNC', abbreviation: 'BVNC', definition: 'Synthetic OOV 3' },
+            { canonical: 'KLRD', abbreviation: 'KLRD', definition: 'Synthetic OOV 4' },
+            { canonical: 'Q-Req', abbreviation: 'Q-Req', definition: 'Synthetic hyphenated' },
+            { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+          ],
+        },
+      ],
+      cacheDir: path.join(dir, 'cache'),
+      confusionPairsPath: pairsPath,
+    });
+
+    // 1. Profanity redactions, prose initialisms, common English words, multi-word stopword spans,
+    //    and cross-acronym collisions must all produce ZERO matches.
+    const noisy = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: [
+              'f***. Be careful, see f*** two.',
+              'I see what you mean. You see, I know that I do want to see if eye if it helps to see,',
+              'so do you are yeah I is a be I c d and a c.',
+              'We should plan the start of standing position for the server load,',
+              'are a load of us a to make to be in the server maybe often async people think know.',
+              'Check TS PC LLM CSV CIA R&D API RX PR CI.',
+            ].join(' '),
+          },
+        ],
+      },
+      idx,
+    );
+    assert.equal(
+      noisy.matches.length,
+      0,
+      `Expected zero false positives, got ${JSON.stringify(noisy.matches)}`,
+    );
+
+    // 2. Valid uppercase initialisms, spoken letter-homophones, lowercase OOV domain acronyms,
+    //    and phonetic compound matches must all resolve cleanly.
+    const valid = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: 'Check IC, FP, C2, I.C., PLN, and q-req.',
+          },
+          {
+            speaker: 'Alex Rivera',
+            text: 'Also check cue f d, see two, ess dee kay, xpdk, zmqt, bvnc, klrd, cue wreck, and ack me.',
+          },
+        ],
+      },
+      idx,
+    );
+    const byCanonical = new Map(valid.matches.map((m) => [m.canonical, m]));
+    assert.equal(byCanonical.get('Integrated Circuit')?.matchedSpan, 'IC');
+    assert.equal(byCanonical.get('Frame Pointer')?.matchedSpan, 'FP');
+    assert.equal(byCanonical.get('Plan')?.matchedSpan, 'PLN');
+    assert.equal(byCanonical.get('Query Format Descriptor')?.matchSource, 'initialism');
+    assert.equal(byCanonical.get('Command and Control')?.matchedSpan, 'C2');
+    assert.equal(byCanonical.get('Command and Control')?.utteranceIds.length, 2);
+    const seeTwoOnly = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Check see two on the link.' }] },
+      idx,
+    );
+    assert.equal(seeTwoOnly.matches[0]?.canonical, 'Command and Control');
+    assert.equal(seeTwoOnly.matches[0]?.matchSource, 'initialism');
+    assert.equal(seeTwoOnly.matches[0]?.matchedSpan, 'see two');
+    assert.equal(byCanonical.get('SDK')?.matchedSpan, 'ess dee kay');
+    assert.equal(byCanonical.get('XPDK')?.matchedSpan, 'xpdk');
+    assert.equal(byCanonical.get('ZMQT')?.matchedSpan, 'zmqt');
+    assert.equal(byCanonical.get('BVNC')?.matchedSpan, 'bvnc');
+    assert.equal(byCanonical.get('KLRD')?.matchedSpan, 'klrd');
+    assert.equal(byCanonical.get('Q-Req')?.matchedSpan, 'q-req');
+    assert.equal(byCanonical.get('ACME')?.matchedSpan, 'ack me');
+
+    const cueWreckOnly = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Check cue wreck on the ticket.' }] },
+      idx,
+    );
+    assert.equal(cueWreckOnly.matches[0]?.canonical, 'Q-Req');
+    assert.equal(cueWreckOnly.matches[0]?.matchSource, 'phonetic');
+    assert.equal(cueWreckOnly.matches[0]?.matchedSpan, 'cue wreck');
+
+    // 3. Identity-exact abbreviations (API, PR, CI, RX, TX, etc.) must be demoted so phonetic
+    //    corrections ("cue wreck" -> Q-Req, "ack me" -> ACME) are never evicted from top 40.
+    const abbrTerms = Array.from({ length: 45 }, (_, i) => ({
+      canonical: `Synthetic Protocol ${i + 1}`,
+      abbreviation: `SP${String(i + 1).padStart(2, '0')}`,
+      definition: `Protocol ${i + 1}`,
+    }));
+    const overflowIdx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            ...abbrTerms,
+            { canonical: 'Application Programming Interface', abbreviation: 'API', definition: 'API' },
+            { canonical: 'Pull Request', abbreviation: 'PR', definition: 'PR' },
+            { canonical: 'Continuous Integration', abbreviation: 'CI', definition: 'CI' },
+            { canonical: 'Receiver', abbreviation: 'RX', definition: 'RX' },
+            { canonical: 'Transmitter', abbreviation: 'TX', definition: 'TX' },
+            { canonical: 'Q-Req', abbreviation: 'Q-Req', definition: 'Synthetic hyphenated' },
+            { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+          ],
+        },
+      ],
+      cacheDir: path.join(dir, 'cache'),
+      confusionPairsPath: pairsPath,
+    });
+    const overflowText = `${abbrTerms.map((t) => t.abbreviation).join(' ')} API PR CI RX TX cue wreck ack me`;
+    const overflowRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: overflowText }] },
+      overflowIdx,
+    );
+    assert.equal(overflowRes.matches.length, 40);
+    const overflowNames = new Set(overflowRes.matches.map((m) => m.canonical));
+    assert.ok(overflowNames.has('Q-Req'), 'phonetic correction Q-Req must not be evicted by exact abbreviation hits');
+    assert.ok(overflowNames.has('ACME'), 'phonetic correction ACME must not be evicted by exact abbreviation hits');
+  });
+});
+
+test('static dictionary cache splits from per-meeting calendar terms and hits base cache across distinct calendars', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const pairsPath = path.join(dir, 'pairs.json');
+    const baseTerms = Array.from({ length: 700 }, (_, i) => ({
+      canonical: `NorthbridgeTerm${i + 1}`,
+      definition: `Synthetic term ${i + 1}`,
+    }));
+    const jsonPath = path.join(dir, 'large-dict.json');
+    await fsp.writeFile(jsonPath, JSON.stringify(baseTerms), 'utf8');
+
+    const calendar1 = {
+      schemaVersion: 'calendar.v1',
+      matched: true,
+      matchType: 'code',
+      eventId: 'evt-cal-1',
+      recurringEventId: null,
+      title: 'Northbridge Alpha Sync',
+      startTime: 1700000000000,
+      endTime: 1700003600000,
+      organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+      attendees: [{ name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false }],
+      description: null,
+      links: [],
+    };
+    const calendar2 = {
+      schemaVersion: 'calendar.v1',
+      matched: true,
+      matchType: 'code',
+      eventId: 'evt-cal-2',
+      recurringEventId: null,
+      title: 'ZETA-Sync Beta Review',
+      startTime: 1700007200000,
+      endTime: 1700010800000,
+      organizer: { name: 'Morgan Chen', email: 'morgan@example.com' },
+      attendees: [{ name: 'Jordan Lee', email: 'jordan@example.com', responseStatus: 'accepted', self: false }],
+      description: null,
+      links: [],
+    };
+
+    let phonemizeCount1 = 0;
+    const idx1 = await buildOrLoadGlossaryIndex({
+      sources: [{ type: 'json', path: jsonPath }],
+      calendar: calendar1,
+      cacheDir,
+      confusionPairsPath: pairsPath,
+      onPhonemize: () => {
+        phonemizeCount1 += 1;
+      },
+    });
+    assert.equal(idx1.baseCacheHit, false);
+    assert.ok(phonemizeCount1 >= 700);
+
+    let phonemizeCount2 = 0;
+    const idx2 = await buildOrLoadGlossaryIndex({
+      sources: [{ type: 'json', path: jsonPath }],
+      calendar: calendar2,
+      cacheDir,
+      confusionPairsPath: pairsPath,
+      onPhonemize: () => {
+        phonemizeCount2 += 1;
+      },
+    });
+    assert.equal(idx2.baseCacheHit, true);
+    assert.equal(idx2.baseSourceHash, idx1.baseSourceHash);
+    assert.notEqual(idx2.sourceHash, idx1.sourceHash);
+    assert.ok(phonemizeCount2 <= 5, `Expected only per-meeting calendar terms phonemized, got ${phonemizeCount2}`);
+    assert.ok(idx2.terms.some((t) => t.canonical === 'Morgan Chen'));
+    assert.ok(idx2.terms.some((t) => t.canonical === 'ZETA-Sync'));
+
+    const res2 = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Ask Morgan Chen about NorthbridgeTerm42.' }] },
+      idx2,
+    );
+    const matched2 = new Set(res2.matches.map((m) => m.canonical));
+    assert.ok(matched2.has('Morgan Chen'));
+    assert.ok(matched2.has('NorthbridgeTerm42'));
+  });
+});
+
+test('short-acronym word-G2P suppression, sentence/clause boundaries, numeric/single-char filtering, and 12-slot exact reservation', async () => {
+  // 1. Short non-word acronyms must NOT register word-G2P phonetic variants, while pronounceable word-acronyms stay phonetic
+  for (const abbrev of ['TLS', 'MHz', 'TSE', 'CS', 'TET', 'BYST', 'CEH', 'SoC', 'CIFP', 'DDC']) {
+    const variants = expandTermVariants({ canonical: abbrev, abbreviation: abbrev });
+    assert.ok(
+      variants.some((v) => v.kind === 'initialism'),
+      `Expected initialism variant for ${abbrev}`,
+    );
+    const nonCompoundPhonetics = variants.filter(
+      (v) => v.kind === 'phonetic' && !v.label.endsWith(':compound'),
+    );
+    assert.equal(
+      nonCompoundPhonetics.length,
+      0,
+      `Expected no word-G2P phonetic variant for ${abbrev}, got ${JSON.stringify(nonCompoundPhonetics)}`,
+    );
+  }
+
+  for (const wordAcronym of ['ACME', 'SIMEX', 'SATCOM', 'NAVAID']) {
+    const variants = expandTermVariants({ canonical: wordAcronym, abbreviation: wordAcronym });
+    assert.ok(
+      variants.some((v) => v.kind === 'phonetic'),
+      `Expected pronounceable word-acronym ${wordAcronym} to retain phonetic variant`,
+    );
+  }
+
+  await withTempDir(async (dir) => {
+    const pairsPath = path.join(dir, 'confusion-pairs.json');
+    const cacheDir = path.join(dir, 'cache');
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'Transaction Expiration Time', abbreviation: 'TET', definition: 'Timeout' },
+            { canonical: 'Transport Layer Security', abbreviation: 'TLS', definition: 'Crypto protocol' },
+            { canonical: 'Megahertz', abbreviation: 'MHz', definition: 'Frequency unit' },
+            { canonical: 'System on Chip', abbreviation: 'SoC', definition: 'Integrated silicon' },
+            { canonical: 'Certified Ethical Hacker', abbreviation: 'CEH', definition: 'Security cert' },
+            { canonical: 'Build Yield Stress Test', abbreviation: 'BYST', definition: 'Stress suite' },
+            { canonical: 'Coded Instrument Flight Procedures', abbreviation: 'CIFP', definition: 'Nav data' },
+            { canonical: 'Direct Data Channel', abbreviation: 'DDC', definition: 'Data bus' },
+            { canonical: 'Control Segment', abbreviation: 'CS', definition: 'Control link' },
+            { canonical: 'Continuous Integration', abbreviation: 'CI', definition: 'CI pipeline' },
+            { canonical: 'Test Support Environment', abbreviation: 'TSE', definition: 'Test env' },
+            { canonical: 'Command and Control', abbreviation: 'C2', definition: 'Operator link' },
+            { canonical: 'Sift', definition: 'Telemetry store' },
+            { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+            { canonical: 'FastReq', abbreviation: 'FastReq', definition: 'Request framework' },
+            { canonical: 'SDK', abbreviation: 'SDK', definition: 'Software Development Kit' },
+            { canonical: 'Avionics Data Concentrator', abbreviation: 'AVDC', definition: 'Data concentrator' },
+            { canonical: 'Auto Control Computer', abbreviation: 'AVCC', definition: 'Control computer' },
+            { canonical: 'Auto Compute Module', abbreviation: 'AVCM', definition: 'Compute module' },
+            { canonical: 'SIMEX', abbreviation: 'SIMEX', definition: 'Simulation harness' },
+          ],
+        },
+      ],
+      cacheDir,
+      confusionPairsPath: pairsPath,
+    });
+
+    // 2. False-positive regression: none of these prose words, numbers, single letters,
+    //    possessive/pluralized acronyms, or cross-sentence boundaries may trigger glossary matches.
+    const poisonRes = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: [
+              'Wait 10 or 2 seconds for tools and tails on all ports and spaces.',
+              'That beast is the best, no need to suck up to sir or sift through hill hills.',
+              'Check Llms and c2\'s performance.',
+              'We used C, R, and S.',
+              'We wrote C++. I checked Sift. Um, also C? I or C; I or C: I or C—I or C--I.',
+            ].join(' '),
+          },
+        ],
+      },
+      idx,
+    );
+    // Note: "Sift" appears as exact capitalized term and "c2's" refers to C2 itself;
+    // ensure ZERO false short-acronym collisions (TET, TLS, MHz, SoC, CEH, BYST, CIFP, DDC, CS, CI, TSE)!
+    const poisonNames = new Set(poisonRes.matches.map((m) => m.canonical));
+    for (const forbidden of [
+      'Transaction Expiration Time',
+      'Transport Layer Security',
+      'Megahertz',
+      'System on Chip',
+      'Certified Ethical Hacker',
+      'Build Yield Stress Test',
+      'Coded Instrument Flight Procedures',
+      'Direct Data Channel',
+      'Control Segment',
+      'Continuous Integration',
+      'Test Support Environment',
+    ]) {
+      assert.equal(
+        poisonNames.has(forbidden),
+        false,
+        `False match for ${forbidden} in ${JSON.stringify(poisonRes.matches)}`,
+      );
+    }
+
+    // 3. Valid matches: split phrases, OOV lowercase avdc/avcc, and exact domain AVCM all resolve
+    const validRes = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: 'Check ack me, fast wreck, ess dee kay, see two, avdc, avcc, and AVCM.',
+          },
+        ],
+      },
+      idx,
+    );
+    const validByName = new Map(validRes.matches.map((m) => [m.canonical, m]));
+    assert.equal(validByName.get('ACME')?.matchedSpan, 'ack me');
+    assert.equal(validByName.get('FastReq')?.matchedSpan, 'fast wreck');
+    assert.equal(validByName.get('SDK')?.matchedSpan, 'ess dee kay');
+    assert.equal(validByName.get('Command and Control')?.matchedSpan, 'see two');
+    assert.equal(validByName.get('Avionics Data Concentrator')?.matchedSpan, 'avdc');
+    assert.equal(validByName.get('Auto Control Computer')?.matchedSpan, 'avcc');
+    assert.equal(validByName.get('Auto Compute Module')?.matchedSpan, 'AVCM');
+
+    // 4a. 40-match cap with slot reservation:
+    //     >40 confusion-pair fixes must NOT starve reserved exact domain terms (AVCM, AVDC, AVDS, API)
+    const capPairsPath = path.join(dir, 'cap-pairs.json');
+    const manyFixes = Array.from({ length: 45 }, (_, i) => ({
+      heard: `heard phrase ${i + 1}`,
+      canonical: `FixTerm${i + 1}`,
+    }));
+    for (const pair of manyFixes) {
+      await learnConfusionPair({
+        heard: pair.heard,
+        canonical: pair.canonical,
+        confusionPairsPath: capPairsPath,
+      });
+    }
+    const trivialExactTerms = Array.from({ length: 20 }, (_, i) => ({
+      canonical: `TRIVIAL${i + 1}`,
+    }));
+    const domainExactTerms = [
+      { canonical: 'Auto Compute Module', abbreviation: 'AVCM', definition: 'Core compute module' },
+      { canonical: 'Avionics Data Concentrator', abbreviation: 'AVDC', definition: 'Data concentrator' },
+      { canonical: 'Avionics Data System', abbreviation: 'AVDS', definition: 'Data system' },
+      { canonical: 'Application Programming Interface', abbreviation: 'API', definition: 'Public API' },
+      { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+      { canonical: 'FastReq', abbreviation: 'FastReq', definition: 'Request framework' },
+      { canonical: 'SDK', abbreviation: 'SDK', definition: 'Software Development Kit' },
+      { canonical: 'Command and Control', abbreviation: 'C2', definition: 'Operator link' },
+      { canonical: 'Auto Control Computer', abbreviation: 'AVCC', definition: 'Control computer' },
+    ];
+    const capIdx = await buildOrLoadGlossaryIndex({
+      sources: [{ type: 'inline', terms: [...trivialExactTerms, ...domainExactTerms] }],
+      cacheDir,
+      confusionPairsPath: capPairsPath,
+    });
+    const capText = [
+      ...manyFixes.map((p) => p.heard),
+      ...trivialExactTerms.map((t) => t.canonical),
+      'AVCM',
+      'avdc',
+      'AVDS',
+      'API',
+      'avcc',
+    ].join('. ');
+    const capRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: capText }] },
+      capIdx,
+    );
+    assert.equal(capRes.matches.length, 40);
+    const capNames = new Set(capRes.matches.map((m) => m.canonical));
+    assert.ok(capNames.has('Auto Compute Module'), 'Reserved exact domain term AVCM must survive 40-match cap');
+    assert.ok(capNames.has('Avionics Data Concentrator'), 'OOV exact AVDC must survive 40-match cap');
+    assert.ok(capNames.has('Avionics Data System'), 'Exact domain AVDS must survive 40-match cap');
+    assert.ok(capNames.has('Application Programming Interface'), 'Exact domain API must survive 40-match cap');
+    assert.ok(capNames.has('Auto Control Computer'), 'OOV exact avcc must survive 40-match cap');
+
+    // 4b. Combined overflow: >20 confusion-pairs + >20 trivial exacts + high-signal fixes & domain exacts
+    const midPairsPath = path.join(dir, 'mid-pairs.json');
+    const midFixes = Array.from({ length: 20 }, (_, i) => ({
+      heard: `mid phrase ${i + 1}`,
+      canonical: `MidFix${i + 1}`,
+    }));
+    for (const pair of midFixes) {
+      await learnConfusionPair({
+        heard: pair.heard,
+        canonical: pair.canonical,
+        confusionPairsPath: midPairsPath,
+      });
+    }
+    const midIdx = await buildOrLoadGlossaryIndex({
+      sources: [{ type: 'inline', terms: [...trivialExactTerms, ...domainExactTerms] }],
+      cacheDir,
+      confusionPairsPath: midPairsPath,
+    });
+    const midText = [
+      ...midFixes.map((p) => p.heard),
+      ...trivialExactTerms.map((t) => t.canonical),
+      'AVCM',
+      'avdc',
+      'AVDS',
+      'API',
+      'avcc',
+      'ack me',
+      'fast wreck',
+      'ess dee kay',
+      'see two',
+    ].join('. ');
+    const midRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: midText }] },
+      midIdx,
+    );
+    assert.equal(midRes.matches.length, 40);
+    const midNames = new Set(midRes.matches.map((m) => m.canonical));
+    assert.ok(midNames.has('Auto Compute Module'));
+    assert.ok(midNames.has('Avionics Data Concentrator'));
+    assert.ok(midNames.has('Auto Control Computer'));
+    assert.ok(midNames.has('ACME'));
+    assert.ok(midNames.has('FastReq'));
+    assert.ok(midNames.has('SDK'));
+    assert.ok(midNames.has('Command and Control'));
+  });
+});
+
+test('C++/C# tokenization, symbol gap boundaries, multi-word phonetic carryover, and trivial/country-code exclusions', async () => {
+  await withTempDir(async (dir) => {
+    const pairsPath = path.join(dir, 'confusion-pairs.json');
+    const cacheDir = path.join(dir, 'cache');
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'Configuration Index', abbreviation: 'CI', definition: 'Config index' },
+            { canonical: 'Configuration Item', abbreviation: 'CI', definition: 'Tracked item' },
+            { canonical: 'ANSI', abbreviation: 'ANSI', definition: 'Standards body' },
+            { canonical: 'System Architecture', definition: 'System architecture overview' },
+            { canonical: 'For Example', abbreviation: 'e.g.', definition: 'Example' },
+            { canonical: 'That Is', abbreviation: 'i.e.', definition: 'Clarification' },
+            { canonical: 'Et Cetera', abbreviation: 'etc.', definition: 'And so forth' },
+            {
+              canonical: 'Global Assurance Standards Agency',
+              abbreviation: 'GASA',
+              definition: 'Standards agency',
+            },
+            { canonical: 'United States', abbreviation: 'US', definition: 'Country' },
+            { canonical: 'United Kingdom', abbreviation: 'UK', definition: 'Country' },
+            { canonical: 'European Union', abbreviation: 'EU', definition: 'Region' },
+            { canonical: 'Cherry-Pick', definition: 'Git cherry-pick' },
+            { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+            { canonical: 'FastReq', abbreviation: 'FastReq', definition: 'Request framework' },
+            { canonical: 'SDK', abbreviation: 'SDK', definition: 'Software Development Kit' },
+            { canonical: 'Command and Control', abbreviation: 'C2', definition: 'Operator link' },
+          ],
+        },
+      ],
+      cacheDir,
+      confusionPairsPath: pairsPath,
+    });
+
+    const falsePosRes = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: [
+              'The C++ I took a look at was written in C++ and written in c++.',
+              'Also check C# and F# code plus C+I, C/I, and C=I.',
+              'We talked about configuration stuff and testing architecture and foo architecture and configuration blarg.',
+              'Here is an example, e.g. or i.e. or etc., and guess a generated file or GUESS A.',
+              'Deployed to US West 2 alongside UK and EU clusters.',
+            ].join(' '),
+          },
+        ],
+      },
+      idx,
+    );
+    assert.equal(
+      falsePosRes.matches.length,
+      0,
+      `Expected zero false positives, got ${JSON.stringify(falsePosRes.matches)}`,
+    );
+
+    const truePosRes = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: 'Please cherry, pick that commit, check ack me, fast wreck, ess dee kay, and see two.',
+          },
+        ],
+      },
+      idx,
+    );
+    const byName = new Map(truePosRes.matches.map((m) => [m.canonical, m]));
+    assert.equal(byName.get('Cherry-Pick')?.matchedSpan, 'cherry, pick');
+    assert.equal(byName.get('ACME')?.matchedSpan, 'ack me');
+    assert.equal(byName.get('FastReq')?.matchedSpan, 'fast wreck');
+    assert.equal(byName.get('SDK')?.matchedSpan, 'ess dee kay');
+    assert.equal(byName.get('Command and Control')?.matchedSpan, 'see two');
+  });
+});
+
+test('Iteration 5A: Object.prototype safety, boundary stopwords, ICAs plural threshold, hyphen-internal exact guard, English word phonetic guard, and hint hygiene', async () => {
+  // 1. Object.prototype keys never crash textToArpabet() or emit "[object Object]"
+  for (const protoWord of [
+    'constructor',
+    '__proto__',
+    'toString',
+    'valueOf',
+    'hasOwnProperty',
+    'isPrototypeOf',
+    'propertyIsEnumerable',
+    'toLocaleString',
+    'constructor-like',
+  ]) {
+    const phones = textToArpabet(protoWord);
+    assert.ok(Array.isArray(phones));
+    assert.ok(phones.length > 0, `Expected non-empty ARPAbet for ${protoWord}`);
+    for (const p of phones) {
+      assert.ok(ARPABET_39_SET.has(p), `Invalid phone ${p} for ${protoWord}`);
+    }
+  }
+  const protoJoined = textToArpabet('__proto__').join(' ');
+  assert.notEqual(protoJoined, 'AB JH EH K T AB JH EH K T');
+
+  await withTempDir(async (dir) => {
+    const pairsPath = path.join(dir, 'confusion-pairs.json');
+    const cacheDir = path.join(dir, 'cache');
+    await learnConfusionPair({
+      heard: 'hittle',
+      canonical: 'HITL',
+      note: 'Hardware-in-the-Loop',
+      confusionPairsPath: pairsPath,
+    });
+
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'Maintenance', definition: 'Maintenance procedure' },
+            { canonical: 'Approval', definition: 'Approval gate' },
+            { canonical: 'ICAs', abbreviation: 'ICAs', definition: 'Indexed cache arrays' },
+            { canonical: 'BAR', abbreviation: 'BAR', definition: 'Synthetic acronym' },
+            { canonical: 'Springs', definition: 'Mechanical springs' },
+            { canonical: 'Ditching', definition: 'Emergency landing on water' },
+            { canonical: 'Sub-system', definition: 'Subsystem module' },
+            { canonical: 'BOAS', abbreviation: 'BOAS', definition: 'Buffer output aggregation service' },
+            { canonical: 'ConOps', abbreviation: 'ConOps', definition: 'Concept of operations' },
+            { canonical: 'ADS-B IN', abbreviation: 'ADS-B IN', definition: 'Traffic receiver' },
+            { canonical: 'HITL', abbreviation: 'HITL', definition: 'Hardware-in-the-Loop' },
+            { canonical: 'ACME', abbreviation: 'ACME', definition: 'Telemetry platform' },
+            { canonical: 'Q-Req', abbreviation: 'Q-Req', definition: 'Synthetic hyphenated' },
+            { canonical: 'Cherry-Pick', definition: 'Git cherry-pick' },
+            { canonical: 'Q-Specs', definition: 'Requirements DB' },
+          ],
+        },
+      ],
+      cacheDir,
+      confusionPairsPath: pairsPath,
+    });
+
+    // 2. Transcript containing Object.prototype words + false-positive traps produces zero matches
+    const falsePos = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: [
+              'Check constructor, __proto__, toString, valueOf, hasOwnProperty, isPrototypeOf, propertyIsEnumerable, toLocaleString.',
+              'We will maintain and verify, approve, a decision, and I see eyes across strings.',
+              'Pitching that idea failed on f-bar.',
+            ].join(' '),
+          },
+        ],
+      },
+      idx,
+    );
+    assert.equal(
+      falsePos.matches.length,
+      0,
+      `Expected zero false positives, got ${JSON.stringify(falsePos.matches)}`,
+    );
+
+    // 3. True positives still match cleanly (including standalone BAR, ICAs, cherry-pick, Q-Specs, and phonetic corrections)
+    const truePos = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: [
+              'Review f-bar and BAR, plus ICAs, cherry-pick, and Q-Specs.',
+              'Also check bowas, con ops, ads being, hittle, ack me, cue wreck, and cherry, pick.',
+            ].join(' '),
+          },
+        ],
+      },
+      idx,
+    );
+    const byName = new Map(truePos.matches.map((m) => [m.canonical, m]));
+    assert.equal(byName.get('BAR')?.matchedSpan, 'BAR');
+    assert.equal(byName.get('BAR')?.matchSource, 'exact');
+    assert.equal(byName.get('ICAs')?.matchedSpan, 'ICAs');
+    assert.equal(byName.get('ICAs')?.matchSource, 'exact');
+    assert.equal(byName.get('Q-Specs')?.matchedSpan, 'Q-Specs');
+    assert.equal(byName.get('BOAS')?.matchedSpan, 'bowas');
+    assert.equal(byName.get('ConOps')?.matchedSpan, 'con ops');
+    assert.equal(byName.get('ADS-B IN')?.matchedSpan, 'ads being');
+    assert.equal(byName.get('HITL')?.matchedSpan, 'hittle');
+    assert.equal(byName.get('ACME')?.matchedSpan, 'ack me');
+    assert.equal(byName.get('Q-Req')?.matchedSpan, 'cue wreck');
+    assert.equal(byName.get('Cherry-Pick')?.canonical, 'Cherry-Pick');
+
+    // 4. hints.mjs suppresses near-identity hyphenated/pluralized matches regardless of matchSource
+    const subsystemRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Inspect the subsystem module.' }] },
+      idx,
+    );
+    assert.ok(subsystemRes.matches.some((m) => m.canonical === 'Sub-system' && m.matchSource === 'phonetic'));
+    assert.deepEqual(filterSafeGlossaryMatches(subsystemRes.matches), []);
+    assert.deepEqual(
+      filterSafeGlossaryMatches([
+        {
+          canonical: 'Sub-system',
+          abbreviation: null,
+          definition: 'Subsystem module',
+          matchedSpan: 'subsystems',
+          utteranceIds: ['u001'],
+          score: 0.99,
+          matchSource: 'phonetic',
+        },
+        {
+          canonical: 'Sub-system',
+          abbreviation: null,
+          definition: 'Subsystem module',
+          matchedSpan: 'sub system',
+          utteranceIds: ['u001'],
+          score: 1.0,
+          matchSource: 'confusion-pair',
+        },
+      ]),
+      [],
+    );
+
+    // 5. Polysemous hint wording includes explicit escape hatch for ordinary words / person names
+    const polyLines = formatSafeGlossaryHintLines({
+      matches: [
+        {
+          canonical: 'Continuous Integration',
+          abbreviation: 'CI',
+          definition: 'Automated build pipeline',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Configuration Item',
+          abbreviation: 'CI',
+          definition: 'Tracked artifact',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+      ],
+    });
+    assert.equal(polyLines.length, 1);
+    assert.match(
+      polyLines[0],
+      /- "CI" -> pick ONLY the meaning matching this meeting's context: \*\*Continuous Integration\*\* \| \*\*Configuration Item\*\* .*ignore all.*grammar or pronouns.*"he".*"she".*ordinary word or a person's name/i,
+    );
+  });
+});
+
+test('Iteration 6A: formatSafeGlossaryHintLines annotates single-meaning short exact acronyms with domain-fit caveat without affecting polysemous, multi-word, or phonetic hints', () => {
+  const hintLines = formatSafeGlossaryHintLines({
+    matches: [
+      {
+        canonical: 'Mode Control Panel',
+        abbreviation: 'MCP',
+        definition: 'Autopilot panel',
+        matchedSpan: 'MCP',
+        matchSource: 'exact',
+        utteranceIds: ['u001'],
+      },
+      {
+        canonical: 'Secondary Surveillance Radar',
+        abbreviation: 'SSR',
+        definition: 'Transponder radar',
+        matchedSpan: 'SSR',
+        matchSource: 'exact',
+        utteranceIds: ['u001'],
+      },
+      {
+        canonical: 'Payload Data Index',
+        abbreviation: null,
+        definition: 'Config data item',
+        matchedSpan: 'XDI',
+        matchSource: 'exact',
+        utteranceIds: ['u001'],
+      },
+      {
+        canonical: 'Automated Fault Analysis Service',
+        abbreviation: 'AVAS',
+        matchedSpan: 'avas',
+        matchSource: 'exact',
+        utteranceIds: ['u001'],
+      },
+      {
+        canonical: 'Simulation Harness',
+        abbreviation: 'SIMEX',
+        definition: 'Sim runner',
+        matchedSpan: 'SIMEX',
+        matchSource: 'exact',
+        utteranceIds: ['u002'],
+      },
+      {
+        canonical: 'Fast Request Framework',
+        abbreviation: 'FastReq',
+        definition: 'Request framework',
+        matchedSpan: 'FastReq',
+        matchSource: 'exact',
+        utteranceIds: ['u002'],
+      },
+      {
+        canonical: 'Avionics Data Controller',
+        abbreviation: 'AVDC',
+        definition: 'Controller unit',
+        matchedSpan: 'avdc',
+        matchSource: 'phonetic',
+        utteranceIds: ['u003'],
+      },
+      {
+        canonical: 'Software Development Kit',
+        abbreviation: 'SDK',
+        matchedSpan: 'ess dee kay',
+        matchSource: 'initialism',
+        utteranceIds: ['u003'],
+      },
+      {
+        canonical: 'Sub-system',
+        abbreviation: null,
+        matchedSpan: 'subsystem',
+        matchSource: 'phonetic',
+        utteranceIds: ['u004'],
+      },
+      {
+        canonical: 'Continuous Integration',
+        abbreviation: 'CI',
+        matchedSpan: 'CI',
+        matchSource: 'exact',
+        utteranceIds: ['u005'],
+      },
+      {
+        canonical: 'Configuration Item',
+        abbreviation: 'CI',
+        matchedSpan: 'CI',
+        matchSource: 'exact',
+        utteranceIds: ['u005'],
+      },
+    ],
+  });
+
+  // Near-identity suppressed; 10 non-suppressed matches -> 9 lines (4 short exact, 2 non-short exact, 1 phonetic, 1 initialism, 1 polysemous CI)
+  assert.equal(hintLines.length, 9);
+
+  const byPrefix = (prefix) => hintLines.find((line) => line.startsWith(prefix));
+  const mcpLine = byPrefix('- "MCP" -> **Mode Control Panel**');
+  const ssrLine = byPrefix('- "SSR" -> **Secondary Surveillance Radar**');
+  const xdiLine = byPrefix('- "XDI" -> **Payload Data Index**');
+  const avasLine = byPrefix('- "avas" -> **Automated Fault Analysis Service**');
+  const simexLine = byPrefix('- "SIMEX" -> **Simulation Harness**');
+  const fastReqLine = byPrefix('- "FastReq" -> **Fast Request Framework**');
+  const avdcLine = byPrefix('- "avdc" -> **Avionics Data Controller**');
+  const sdkLine = byPrefix('- "ess dee kay" -> **Software Development Kit**');
+  const ciLine = byPrefix('- "CI" -> pick ONLY');
+
+  assert.match(mcpLine, /Mode Control Panel.*\(MCP\).*Autopilot panel.*expand ONLY if surrounding domain context fits; ignore if software\/unrelated context/);
+  assert.match(ssrLine, /Secondary Surveillance Radar.*\(SSR\).*expand ONLY if surrounding domain context fits; ignore if software\/unrelated context/);
+  assert.match(xdiLine, /Payload Data Index.*expand ONLY if surrounding domain context fits; ignore if software\/unrelated context/);
+  assert.match(avasLine, /Automated Fault Analysis Service.*\(AVAS\).*expand ONLY if surrounding domain context fits; ignore if software\/unrelated context/);
+
+  assert.equal(simexLine, '- "SIMEX" -> **Simulation Harness** (SIMEX) — Sim runner');
+  assert.equal(fastReqLine, '- "FastReq" -> **Fast Request Framework** (FastReq) — Request framework');
+  assert.equal(avdcLine, '- "avdc" -> **Avionics Data Controller** (AVDC) — Controller unit');
+  assert.equal(sdkLine, '- "ess dee kay" -> **Software Development Kit** (SDK)');
+  assert.ok(ciLine && ciLine.includes('**Continuous Integration** | **Configuration Item**'));
+  assert.equal(hintLines.some((line) => line.includes('Sub-system')), false);
 });

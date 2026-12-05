@@ -3979,7 +3979,8 @@
         const boundEntry = existingTracking.entry;
         if (boundEntry.text !== parsed.text) {
           boundEntry.text = parsed.text;
-          boundEntry.timestamp = getTimestampString();
+          if (!boundEntry.startMs) boundEntry.startMs = now;
+          if (!boundEntry.timestamp) boundEntry.timestamp = getTimestampString(new Date(boundEntry.startMs));
           boundEntry.endMs = now;
           return boundEntry;
         }
@@ -3995,7 +3996,8 @@
 
       if (cleanIncoming.startsWith(lastEntry.text) || cleanIncoming.length > lastEntry.text.length) {
         lastEntry.text = cleanIncoming;
-        lastEntry.timestamp = getTimestampString();
+        if (!lastEntry.startMs) lastEntry.startMs = now;
+        if (!lastEntry.timestamp) lastEntry.timestamp = getTimestampString(new Date(lastEntry.startMs));
         lastEntry.endMs = now;
         state.seenElementMap.set(blockEl, { entry: lastEntry, speaker: parsed.speaker });
         return lastEntry;
@@ -4008,7 +4010,8 @@
       // Check if ASR split an existing sentence
       const combined = `${lastEntry.text} ${cleanIncoming}`.trim();
       lastEntry.text = combined;
-      lastEntry.timestamp = getTimestampString();
+      if (!lastEntry.startMs) lastEntry.startMs = now;
+      if (!lastEntry.timestamp) lastEntry.timestamp = getTimestampString(new Date(lastEntry.startMs));
       lastEntry.endMs = now;
       state.seenElementMap.set(blockEl, { entry: lastEntry, speaker: parsed.speaker });
       return lastEntry;
@@ -4022,7 +4025,7 @@
       id: `${now}-${Math.random().toString(36).substr(2, 6)}`,
       speaker: parsed.speaker,
       avatar: parsed.avatar,
-      timestamp: getTimestampString(),
+      timestamp: getTimestampString(new Date(now)),
       startMs: now,
       endMs: now + 1200,
       text: cleanText

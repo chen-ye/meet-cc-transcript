@@ -16,6 +16,8 @@ import { computeUtterancesSha256, normalizeTranscriptInput } from '../src/input.
 import {
   APPLE_CHUNK_CHARS,
   DEFAULT_LARGE_CHUNK_CHARS,
+  buildMinutesChunkPrompt,
+  buildMinutesSystemPrompt,
   chunkNormalizedTurns,
   extractUserNotesText,
   filterGlossaryForChunk,
@@ -474,7 +476,8 @@ type: meeting
   });
 
   assert.ok(calls.length >= 2, 'Expected apple:system to chunk across multiple calls');
-  assert.match(calls[0].prompt[0].content, /Focus on parser rollout and migration runbook/);
+  // apple:system omits userNotes from Stage 1 so notes.md is kept strictly in Stage 2
+  assert.doesNotMatch(calls[0].prompt[0].content, /Focus on parser rollout and migration runbook/);
 
   const parsed = MinutesV1Schema.parse(res.minutes);
   assert.equal(parsed.model, 'apple:system');
@@ -517,7 +520,7 @@ test('Failure path: verifier strips hallucinated u999 citations, nullifies unkno
       { speaker: 'Alex Rivera', timestamp: '09:00:00', text: 'First monologue point.' },
       { speaker: 'Alex Rivera', timestamp: '09:00:10', text: 'Second monologue point.' },
       { speaker: 'Alex Rivera', timestamp: '09:00:20', text: 'Third monologue point.' },
-      { speaker: 'Alex Rivera', timestamp: '09:00:30', text: 'Fourth monologue point.' },
+      { speaker: 'Alex Rivera', timestamp: '09:00:30', text: 'Fourth monologue ZQX point.' },
       { speaker: 'Alex Rivera', timestamp: '09:00:40', text: 'Fifth monologue point.' },
     ],
   });
@@ -602,7 +605,7 @@ test('Failure path: verifier strips hallucinated u999 citations, nullifies unkno
       },
     ],
     rawUnclearSpans: [
-      { raw: 'Valid unclear', utteranceId: 'u004', candidates: [] },
+      { raw: 'ZQX point', utteranceId: 'u004', candidates: [] },
       { raw: 'Hallucinated unclear', utteranceId: 'u999', candidates: ['Fake'] },
     ],
   });
@@ -648,7 +651,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
                   id: 'a',
                   speaker: 'Sam Lee',
                   modality: 'statement',
-                  text: 'First chunk statement.',
+                  text: 'First chunk statement recorded.',
                   context: null,
                   owner: null,
                   dueText: null,
@@ -671,7 +674,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
                 id: 'dup',
                 speaker: 'Sam Lee',
                 modality: 'statement',
-                text: 'First chunk statement rephrased.',
+                text: 'First chunk statement rephrased again.',
                 context: null,
                 owner: null,
                 dueText: null,
@@ -708,7 +711,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
   assert.equal(allItems.length, 2);
   assert.deepEqual(
     allItems.map((i) => i.text),
-    ['First chunk statement.', 'Later chunk decision.'],
+    ['First chunk statement recorded.', 'Later chunk decision.'],
   );
 });
 
@@ -862,11 +865,31 @@ test('meeting-minutes CLI supports --help, stdin (--in -), --out, --out-md, and 
   });
 });
 
-test('apple:system Stage 1 prompt caps userNotes <= 1500 chars and total prompt+instructions <= 8500 chars', async () => {
+test('apple:system Stage 1 prompt omits userNotes (kept in Stage 2) and keeps total prompt+instructions <= 8500 chars', async () => {
   const { model, calls } = makeMockLanguageModel({
     provider: 'apple',
     modelId: 'system',
-    responder: async () => ({ sections: [], unclearSpans: [] }),
+    responder: async () => ({
+      sections: [
+        {
+          heading: 'Discussion',
+          items: [
+            {
+              id: 'u-item-1',
+              speaker: 'Alex Rivera',
+              modality: 'statement',
+              text: 'Reviewed topic zero through topic nine in detail.',
+              context: null,
+              owner: null,
+              dueText: null,
+              explicitCommitment: null,
+              utteranceIds: ['u001'],
+            },
+          ],
+        },
+      ],
+      unclearSpans: [],
+    }),
   });
 
   const hugeNotes = '- Focus item with extensive detail.\n'.repeat(200);
@@ -889,9 +912,16 @@ test('apple:system Stage 1 prompt caps userNotes <= 1500 chars and total prompt+
     .map((m) => (typeof m.content === 'string' ? m.content : m.content.map((c) => c.text || '').join('')))
     .join('\n');
   assert.ok(sysText.length + usrText.length <= 8500, `Got ${sysText.length + usrText.length}`);
-  const notesPart = sysText.split('User Notes (Focus Weighting):')[1] || '';
-  const notesBody = notesPart.split('\n').slice(2).join('\n');
-  assert.ok(notesBody.length <= 1500, `Expected capped userNotes <= 1500, got ${notesBody.length}`);
+  assert.equal(sysText.includes('User Notes (Focus Weighting):'), false);
+  assert.equal(sysText.includes('Focus item with extensive detail'), false);
+
+  // Non-apple models still receive User Notes in Stage 1
+  const localSysPrompt = buildMinutesSystemPrompt({
+    userNotes: '- Focus item for local model',
+    modelSpec: 'local:default',
+  });
+  assert.match(localSysPrompt, /User Notes \(Focus Weighting\):/);
+  assert.match(localSysPrompt, /Focus item for local model/);
 });
 
 test('apple:* chunk budget and prompt budget scale dynamically from contextSize (4096 -> 1800/8500, 8192 -> 3600/17000, >=10240 -> <=4500)', async () => {
@@ -1013,6 +1043,21 @@ test('Chunk fallback: strips overlap on GUARDRAIL_VIOLATION and succeeds without
       }
       const primarySection = req.prompt.split('### PRIMARY TRANSCRIPT TURNS')[1] || '';
       const items = [];
+      for (const id of ['u001', 'u002', 'u003']) {
+        if (primarySection.includes(`[${id}]`)) {
+          items.push({
+            id: `i-${id}`,
+            speaker: 'Alex Rivera',
+            modality: 'statement',
+            text: `Clean primary turn ${id} processed.`,
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: [id],
+          });
+        }
+      }
       if (primarySection.includes('[u004]')) {
         items.push({
           id: 'i-4',
@@ -1132,7 +1177,7 @@ test('Chunk fallback: bisects turns on GUARDRAIL_VIOLATION/REFUSAL/content-filte
             id: `item-${id}`,
             speaker: 'Alex Rivera',
             modality: 'statement',
-            text: `Extracted ${id} cleanly.`,
+            text: `Extracted ${id} turn cleanly.`,
             context: null,
             owner: null,
             dueText: null,
@@ -1171,7 +1216,7 @@ test('Chunk fallback: bisects turns on GUARDRAIL_VIOLATION/REFUSAL/content-filte
   MinutesV1Schema.parse(res.minutes);
   const extractedTexts = res.minutes.sections.flatMap((s) => s.items.map((i) => i.text));
   for (const id of ['u001', 'u002', 'u003', 'u005', 'u006', 'u008']) {
-    assert.ok(extractedTexts.includes(`Extracted ${id} cleanly.`), `Missing ${id}`);
+    assert.ok(extractedTexts.includes(`Extracted ${id} turn cleanly.`), `Missing ${id}`);
   }
   assert.equal(res.warnings.length, 2);
   assert.deepEqual(res.warnings[0].utteranceIds, ['u004']);
@@ -1305,4 +1350,941 @@ test('Chunk fallback: CONTEXT_WINDOW_EXCEEDED truncates oversized single turn sa
     },
   );
   assert.equal(httpCalls, 1);
+});
+
+test('Heading diversity: buildMinutesChunkPrompt omits banter headings, caps to last 5 hints, and instructs against banter-heading collapse', async () => {
+  const sysPrompt = buildMinutesSystemPrompt({ chatterMode: 'aside' });
+  assert.match(sysPrompt, /third-person prose/i);
+  assert.match(sysPrompt, /Set context to null unless adding genuinely distinct precedent or constraint/i);
+  assert.match(sysPrompt, /Set owner ONLY on "action", "proposal", or "decision"/i);
+
+  const chunkPrompt = buildMinutesChunkPrompt(
+    {
+      overlapTurns: [],
+      turns: [
+        {
+          utteranceIds: ['u008'],
+          timestamp: '10:08:00',
+          speaker: 'Alex Rivera',
+          text: 'Let us review the K-Sync retry queue metrics.',
+        },
+      ],
+      glossaryMatches: [],
+    },
+    {
+      title: 'K-Sync Architecture',
+      participants: ['Alex Rivera', 'Sam Lee'],
+      existingHeadings: [
+        'Asides',
+        'Opening Banter',
+        'Small Talk',
+        'Topic 1',
+        'Topic 2',
+        'Topic 3',
+        'Topic 4',
+        'Topic 5',
+        'Topic 6',
+      ],
+    },
+  );
+
+  assert.equal(chunkPrompt.includes('Asides'), false);
+  assert.equal(chunkPrompt.includes('Opening Banter'), false);
+  assert.equal(chunkPrompt.includes('Small Talk'), false);
+  assert.equal(chunkPrompt.includes('Topic 1'), false);
+  assert.match(chunkPrompt, /Topic 2, Topic 3, Topic 4, Topic 5, Topic 6/);
+  assert.match(chunkPrompt, /optional reference hints only/i);
+  assert.match(
+    chunkPrompt,
+    /Create a concise, accurate section heading for the actual topic in THIS chunk; reuse a prior heading ONLY when continuing that exact topic—never file unrelated technical topics under an earlier banter heading\./,
+  );
+
+  // End-to-end multi-chunk check: chunk 0 emits Asides (aside-only) + Telemetry; chunk 1 only sees Telemetry
+  const utterances = [
+    { speaker: 'Alex Rivera', timestamp: '10:00:00', text: buildSentenceRun(2, 20) },
+    { speaker: 'Sam Lee', timestamp: '10:01:00', text: buildSentenceRun(2, 20) },
+    { speaker: 'Alex Rivera', timestamp: '10:02:00', text: buildSentenceRun(2, 20) },
+    { speaker: 'Sam Lee', timestamp: '10:03:00', text: buildSentenceRun(2, 20) },
+  ];
+  const seenPrompts = [];
+  const { model } = makeMockLanguageModel({
+    responder: async (callOptions, idx) => {
+      const userText =
+        callOptions.prompt.find((m) => m.role === 'user')?.content?.[0]?.text || '';
+      seenPrompts.push(userText);
+      if (idx === 0) {
+        return {
+          sections: [
+            {
+              heading: 'Casual Setup',
+              items: [
+                {
+                  id: 'a1',
+                  speaker: 'Alex Rivera',
+                  modality: 'aside',
+                  text: 'Alex Rivera greeted Sam Lee at the start.',
+                  context: null,
+                  owner: null,
+                  dueText: null,
+                  explicitCommitment: null,
+                  utteranceIds: ['u001'],
+                },
+              ],
+            },
+            {
+              heading: 'ACME Telemetry',
+              items: [
+                {
+                  id: 's1',
+                  speaker: 'Sam Lee',
+                  modality: 'statement',
+                  text: 'Sam Lee reported ACME Telemetry throughput is stable.',
+                  context: null,
+                  owner: null,
+                  dueText: null,
+                  explicitCommitment: null,
+                  utteranceIds: ['u002'],
+                },
+              ],
+            },
+          ],
+          unclearSpans: [],
+        };
+      }
+      return {
+        sections: [
+          {
+            heading: 'FastReq Rollout',
+            items: [
+              {
+                id: 'd1',
+                speaker: 'Sam Lee',
+                modality: 'decision',
+                text: 'Proceed with FastReq rollout next Tuesday.',
+                context: null,
+                owner: 'Sam Lee',
+                dueText: null,
+                explicitCommitment: null,
+                utteranceIds: ['u004'],
+              },
+            ],
+          },
+        ],
+        unclearSpans: [],
+      };
+    },
+  });
+
+  await generateMeetingMinutes({
+    transcript: { sessionId: 'abc-defg-hij_1788990000000', utterances },
+    model,
+    chunkChars: 1000,
+  });
+
+  assert.equal(seenPrompts.length, 2);
+  assert.equal(seenPrompts[1].includes('Casual Setup'), false);
+  assert.ok(seenPrompts[1].includes('ACME Telemetry'));
+});
+
+test('Verifier enforces context/owner/fragment/near-dup hygiene, strict unclearSpans grounding + snapping, and renderMinutesMarkdown owner gating', () => {
+  const transcript = normalizeTranscriptInput({
+    sessionId: 'abc-defg-hij_1788990000000',
+    title: 'ACME Verification Call',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Welcome everyone, audio check sounds good.' }, // u001
+      { speaker: 'Sam Lee', timestamp: '10:00:10', text: 'We should migrate the ACME queue before Friday.' }, // u002
+      { speaker: 'Alex Rivera', timestamp: '10:00:20', text: 'Wait, check the ZQX protocol config in staging.' }, // u003
+      { speaker: 'Sam Lee', timestamp: '10:00:30', text: 'I am going to look into that and kind of like check.' }, // u004
+      { speaker: 'Alex Rivera', timestamp: '10:00:40', text: 'We need to finalize the K-Sync retry policy by Thursday.' }, // u005
+      { speaker: 'Sam Lee', timestamp: '10:00:50', text: 'Also remember fast wreck traceability needs a quick review.' }, // u006
+      { speaker: 'Alex Rivera', timestamp: '10:01:00', text: 'Unrelated late wrap-up note about Q4 budgets.' }, // u007
+      { speaker: 'Sam Lee', timestamp: '10:01:10', text: 'Another budget item for Q4 planning review.' }, // u008
+      { speaker: 'Alex Rivera', timestamp: '10:01:20', text: 'Final point on the ACME queue migration timeline.' }, // u009
+    ],
+  });
+
+  const verified = verifyMinutes({
+    transcript,
+    model: 'local:default',
+    chatterMode: 'aside',
+    rawSections: [
+      {
+        heading: 'Asides',
+        items: [
+          {
+            id: 'frag-aside',
+            speaker: 'Alex Rivera',
+            modality: 'aside',
+            text: 'Audio check.', // < 4 words -> dropped
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+          {
+            id: 'label-aside',
+            speaker: 'Alex Rivera',
+            modality: 'aside',
+            text: 'Asides', // pure label -> dropped
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+          {
+            id: 'valid-aside',
+            speaker: 'Alex Rivera',
+            modality: 'aside',
+            text: 'Participants completed an opening audio check.',
+            context: 'None', // -> nullified
+            owner: 'Alex Rivera', // statement/aside -> nullified
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+        ],
+      },
+      {
+        heading: 'ACME Queue',
+        items: [
+          {
+            id: 'stmt-dup-ctx',
+            speaker: 'Sam Lee',
+            modality: 'statement',
+            text: 'Sam Lee noted that the ACME queue should be migrated before Friday.',
+            context: 'Sam Lee noted the ACME queue should be migrated before Friday.', // Jaccard >= 0.70 -> nullified
+            owner: 'Sam Lee', // statement -> nullified
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u002'],
+          },
+          {
+            id: 'stmt-frag',
+            speaker: 'Sam Lee',
+            modality: 'statement',
+            text: 'Queue migration.', // < 4 words -> dropped
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u002'],
+          },
+          {
+            id: 'stmt-near-dup',
+            speaker: 'Sam Lee',
+            modality: 'statement',
+            text: 'Sam Lee noted the ACME queue should be migrated before Friday afternoon.', // Jaccard >= 0.72 & within 3 turns of u002 -> merged!
+            context: 'Follows up on last week outage', // distinct precedent -> preserved on merge!
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u004'],
+          },
+          {
+            id: 'act-1',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Finalize the K-Sync retry policy by Thursday.',
+            context: 'Required prior to staging freeze.',
+            owner: 'Alex Rivera',
+            dueText: 'Thursday',
+            explicitCommitment: true,
+            utteranceIds: ['u005'],
+          },
+          {
+            id: 'stmt-far',
+            speaker: 'Alex Rivera',
+            modality: 'statement',
+            text: 'Alex Rivera raised a final point on the ACME queue migration timeline.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u009'], // >3 turns away from u004 and distinct enough -> kept separate
+          },
+        ],
+      },
+    ],
+    rawUnclearSpans: [
+      // Too many words (>8) -> dropped
+      {
+        raw: 'one two three four five six seven eight nine ZQX',
+        utteranceId: 'u003',
+        candidates: [],
+      },
+      // Too many chars (>80) -> dropped
+      {
+        raw: 'ZQX_'.repeat(22),
+        utteranceId: 'u003',
+        candidates: [],
+      },
+      // >=3 lowercase common English words -> dropped
+      {
+        raw: 'kind of like',
+        utteranceId: 'u004',
+        candidates: [],
+      },
+      // Hallucinated span absent from local window -> dropped
+      {
+        raw: 'PhantomProtocol',
+        utteranceId: 'u001',
+        candidates: [],
+      },
+      // Misaligned by 1 turn: declared u002, actually in u003 -> snapped to u003!
+      {
+        raw: 'ZQX protocol',
+        utteranceId: 'u002',
+        candidates: [],
+      },
+      // Misaligned by 2 turns: declared u004, actually in u006 -> snapped to u006!
+      {
+        raw: 'fast wreck',
+        utteranceId: 'u004',
+        candidates: ['FastReq'],
+      },
+    ],
+  });
+
+  // Asides section has only valid-aside, with null context and null owner
+  assert.equal(verified.sections.length, 2);
+  assert.equal(verified.sections[0].items.length, 1);
+  assert.equal(verified.sections[0].items[0].owner, null);
+  assert.equal(verified.sections[0].items[0].context, null);
+
+  // ACME Queue: stmt-dup-ctx merged with stmt-near-dup (keeping distinct context), act-1, stmt-far
+  const queueItems = verified.sections[1].items;
+  assert.equal(queueItems.length, 3);
+  assert.equal(queueItems[0].owner, null);
+  assert.equal(queueItems[0].context, 'Follows up on last week outage');
+  assert.deepEqual(queueItems[0].utteranceIds, ['u002', 'u004']);
+  assert.equal(queueItems[1].owner, 'Alex Rivera');
+
+  // unclearSpans: only ZQX protocol (snapped u002->u003) and fast wreck (snapped u004->u006)
+  assert.deepEqual(
+    verified.unclearSpans.map((s) => ({ raw: s.raw, utteranceId: s.utteranceId })),
+    [
+      { raw: 'ZQX protocol', utteranceId: 'u003' },
+      { raw: 'fast wreck', utteranceId: 'u006' },
+    ],
+  );
+
+  // renderMinutesMarkdown only renders *(Owner: ...)* on action/proposal/decision even if unverified object has owner on statement
+  const unverifiedWithStatementOwner = {
+    ...verified,
+    sections: [
+      {
+        heading: 'Test',
+        items: [
+          {
+            id: 'item-1',
+            speaker: 'Alex Rivera',
+            modality: 'statement',
+            text: 'Alex Rivera shared a status update on ACME.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u002'],
+          },
+          {
+            id: 'item-2',
+            speaker: 'Sam Lee',
+            modality: 'proposal',
+            text: 'Sam Lee proposed adopting FastReq checks.',
+            context: null,
+            owner: 'Sam Lee',
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u006'],
+          },
+        ],
+      },
+    ],
+  };
+  const rendered = renderMinutesMarkdown(unverifiedWithStatementOwner, {
+    transcript,
+    citationStyle: 'standalone',
+  });
+  assert.doesNotMatch(rendered, /status update on ACME\.\s*\*\(Owner:/);
+  assert.match(rendered, /FastReq checks\.\s*\*\(Owner: Sam Lee\)\*/);
+});
+
+test('Stage 1 prompt filters common/numeric glossary spans, enforces action/stitched rules, and verifyMinutes handles backchannel snapping/dropping + stitched-sibling recovery', () => {
+  const sysPrompt = buildMinutesSystemPrompt({ modelSpec: 'local:default' });
+  assert.match(sysPrompt, /EXCLUDE tasks already completed live on the call/i);
+  assert.match(sysPrompt, /rhetorical complaints\/questions/i);
+  assert.match(sysPrompt, /include ALL constituent IDs/i);
+
+  const chunkPrompt = buildMinutesChunkPrompt(
+    {
+      overlapTurns: [],
+      turns: [
+        {
+          utteranceIds: ['u001'],
+          timestamp: '10:00:00',
+          speaker: 'Alex Rivera',
+          text: 'We checked 10 tools, ports, spaces, and latching with FastReq.',
+        },
+      ],
+      glossaryMatches: [
+        { canonical: 'Tactical Event Network', abbreviation: 'TEN', matchedSpan: '10', matchSource: 'phonetic', utteranceIds: ['u001'] },
+        { canonical: 'Tools Suite', abbreviation: 'TS', matchedSpan: 'tools', matchSource: 'phonetic', utteranceIds: ['u001'] },
+        { canonical: 'Port Service', abbreviation: 'PS', matchedSpan: 'ports', matchSource: 'phonetic', utteranceIds: ['u001'] },
+        { canonical: 'Spaces Platform', abbreviation: 'SP', matchedSpan: 'spaces', matchSource: 'phonetic', utteranceIds: ['u001'] },
+        { canonical: 'Latching Relay', abbreviation: 'LR', matchedSpan: 'latching', matchSource: 'phonetic', utteranceIds: ['u001'] },
+        { canonical: 'Fast Request Framework', abbreviation: 'FastReq', matchedSpan: 'FastReq', matchSource: 'exact', utteranceIds: ['u001'] },
+      ],
+    },
+    { title: 'Glossary Filter Check', participants: ['Alex Rivera'] },
+  );
+  assert.equal(chunkPrompt.includes('Tactical Event Network'), false);
+  assert.equal(chunkPrompt.includes('Tools Suite'), false);
+  assert.equal(chunkPrompt.includes('Port Service'), false);
+  assert.equal(chunkPrompt.includes('Spaces Platform'), false);
+  assert.equal(chunkPrompt.includes('Latching Relay'), false);
+  assert.match(chunkPrompt, /Fast Request Framework/);
+
+  // verifyMinutes: backchannel-only citation snapping/dropping + stitched-sibling recovery
+  const transcript = normalizeTranscriptInput({
+    sessionId: 'abc-defg-hij_1788990000000',
+    title: 'Stitched & Backchannel Verification',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'So we should deploy the' }, // u001 (stitched with u003)
+      { speaker: 'Sam Lee', timestamp: '10:00:01', text: 'uh-huh' }, // u002 (backchannel)
+      { speaker: 'Alex Rivera', timestamp: '10:00:02', text: 'new telemetry parser before Friday afternoon.' }, // u003
+      { speaker: 'Sam Lee', timestamp: '10:00:10', text: 'Hello.' }, // u004 (<=2w greeting)
+      { speaker: 'Alex Rivera', timestamp: '10:00:20', text: 'We must finalize the FastReq retry backoff config before staging freeze.' }, // u005
+      { speaker: 'Sam Lee', timestamp: '10:00:25', text: 'Sounds good.' }, // u006 (<=2w backchannel near u005)
+      { speaker: 'Alex Rivera', timestamp: '10:00:40', text: 'No.' }, // u007 (<=2w near nothing matching notes)
+      { speaker: 'Sam Lee', timestamp: '10:00:50', text: 'Let us wrap up the meeting now.' }, // u008
+    ],
+  });
+
+  const { turns } = normalizeTurns(transcript);
+  const verified = verifyMinutes({
+    transcript,
+    normalizedTurns: turns,
+    rawSections: [
+      {
+        heading: 'Telemetry & FastReq',
+        items: [
+          {
+            id: 'stitched-missing-sibling',
+            speaker: 'Alex Rivera',
+            modality: 'decision',
+            text: 'Deploy the new telemetry parser before Friday afternoon.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'], // missing stitched sibling u003!
+          },
+          {
+            id: 'backchannel-snappable',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Finalize the FastReq retry backoff config before staging freeze.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: null,
+            explicitCommitment: true,
+            utteranceIds: ['u006'], // <=2w "Sounds good." adjacent to u005
+          },
+          {
+            id: 'backchannel-ungrounded',
+            speaker: 'Sam Lee',
+            modality: 'action',
+            text: 'Update the Q4 hiring budget spreadsheet with finance leadership.',
+            context: null,
+            owner: 'Sam Lee',
+            dueText: null,
+            explicitCommitment: false,
+            utteranceIds: ['u007'], // <=2w "No." with no matching adjacent utterance
+          },
+          {
+            id: 'aside-short-cite-ok',
+            speaker: 'Sam Lee',
+            modality: 'aside',
+            text: 'Sam Lee greeted the rest of the team at the start of the call.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u004'], // aside items are exempt from backchannel drop
+          },
+        ],
+      },
+    ],
+  });
+
+  const items = verified.sections[0].items;
+  assert.equal(items.length, 3);
+  // Stitched sibling u003 automatically recovered alongside u001
+  assert.deepEqual(items[0].utteranceIds, ['u001', 'u003']);
+  // Backchannel-only citation u006 snapped to u005
+  assert.deepEqual(items[1].utteranceIds, ['u005']);
+  // Aside kept untouched
+  assert.equal(items[2].modality, 'aside');
+  assert.deepEqual(items[2].utteranceIds, ['u004']);
+  // Ungrounded item citing only "No." dropped
+  assert.equal(
+    items.some((it) => it.text.includes('hiring budget')),
+    false,
+  );
+});
+
+test('verifyMinutes deterministically backfills speaker: null when validIds share one verified speaker, and Stage 1 prompt captures live completions as statements', () => {
+  const sysPrompt = buildMinutesSystemPrompt({ modelSpec: 'apple:system' });
+  assert.match(sysPrompt, /live completion reported during the call/i);
+  assert.match(sysPrompt, /I booked a meeting/);
+
+  const transcript = normalizeTranscriptInput({
+    sessionId: 'backfill_1788990000000',
+    title: 'Speaker Backfill Sync',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Let us review the telemetry packet parser.' }, // u001
+      { speaker: 'Sam Lee', timestamp: '10:00:10', text: 'I booked a meeting tomorrow for the follow-up.' }, // u002
+      { speaker: 'Alex Rivera', timestamp: '10:00:20', text: 'Sounds good, also check the XFD status page.' }, // u003
+    ],
+  });
+
+  const verified = verifyMinutes({
+    transcript,
+    model: 'apple:system',
+    chatterMode: 'aside',
+    rawSections: [
+      {
+        heading: 'Telemetry Packet Parser',
+        items: [
+          {
+            id: 'null-single',
+            speaker: null,
+            modality: 'statement',
+            text: 'Alex Rivera asked to review the telemetry packet parser and XFD status page.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001', 'u003'], // both Alex Rivera -> backfill Alex Rivera
+          },
+          {
+            id: 'blank-single',
+            speaker: '   ',
+            modality: 'statement',
+            text: 'Sam Lee booked a meeting tomorrow for the follow-up.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u002'], // Sam Lee -> backfill Sam Lee
+          },
+          {
+            id: 'null-mixed',
+            speaker: null,
+            modality: 'statement',
+            text: 'Participants discussed parser and follow-up meeting timing.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001', 'u002'], // mixed speakers -> stay null
+          },
+          {
+            id: 'unknown-non-empty',
+            speaker: 'Ghost Speaker',
+            modality: 'statement',
+            text: 'Ghost speaker claim should not be backfilled.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'], // non-empty unverified -> stay null
+          },
+        ],
+      },
+    ],
+  });
+
+  const items = verified.sections[0].items;
+  assert.equal(items.length, 4);
+  assert.equal(items[0].speaker, 'Alex Rivera');
+  assert.equal(items[1].speaker, 'Sam Lee');
+  assert.equal(items[2].speaker, null);
+  assert.equal(items[3].speaker, null);
+});
+
+test('generateMeetingMinutes retries once with overlapTurns: [] on 0-item >=40-word substantive chunk and records empty_substantive_chunk warning if still empty', async () => {
+  // 1. Recovery succeeds on retry (initial call dropped items due to missing/malformed utteranceIds)
+  const utterances = [
+    { speaker: 'Alex Rivera', timestamp: '10:00:00', text: buildSentenceRun(3, 20) }, // u001 (60w, chunk 0)
+    { speaker: 'Sam Lee', timestamp: '10:01:00', text: buildSentenceRun(3, 20) }, // u002 (60w, chunk 1)
+    { speaker: 'Alex Rivera', timestamp: '10:02:00', text: buildSentenceRun(3, 20) }, // u003 (60w, chunk 2)
+  ];
+
+  const chunk1Prompts = [];
+  const { model: recoverModel } = makeMockLanguageModel({
+    provider: 'apple',
+    modelId: 'system',
+    responder: async (callOptions) => {
+      const userText = callOptions.prompt.find((m) => m.role === 'user')?.content?.[0]?.text || '';
+      const primary = userText.split('### PRIMARY TRANSCRIPT TURNS')[1] || '';
+      if (primary.includes('[u001]')) {
+        return {
+          sections: [
+            {
+              heading: 'Chunk Zero',
+              items: [
+                {
+                  id: 'c0',
+                  speaker: 'Alex Rivera',
+                  modality: 'statement',
+                  text: 'Chunk zero substantive summary point.',
+                  context: null,
+                  owner: null,
+                  dueText: null,
+                  explicitCommitment: null,
+                  utteranceIds: ['u001'],
+                },
+              ],
+            },
+          ],
+          unclearSpans: [],
+        };
+      }
+      if (primary.includes('[u002]')) {
+        chunk1Prompts.push(userText);
+        if (chunk1Prompts.length === 1) {
+          // Simulate apple:system dropping utteranceIds -> 0 valid items after verification
+          return {
+            sections: [
+              {
+                heading: 'Bad IDs',
+                items: [
+                  {
+                    id: 'bad',
+                    speaker: null,
+                    modality: 'statement',
+                    text: 'Dropped item because utteranceIds are malformed.',
+                    context: null,
+                    owner: null,
+                    dueText: null,
+                    explicitCommitment: null,
+                    utteranceIds: ['u999'],
+                  },
+                ],
+              },
+            ],
+            unclearSpans: [],
+          };
+        }
+        return {
+          sections: [
+            {
+              heading: 'Chunk One Recovered',
+              items: [
+                {
+                  id: 'c1',
+                  speaker: null,
+                  modality: 'decision',
+                  text: 'Recovered substantive decision from chunk one.',
+                  context: null,
+                  owner: null,
+                  dueText: null,
+                  explicitCommitment: null,
+                  utteranceIds: ['u002'],
+                },
+              ],
+            },
+          ],
+          unclearSpans: [],
+        };
+      }
+      return {
+        sections: [
+          {
+            heading: 'Chunk Two',
+            items: [
+              {
+                id: 'c2',
+                speaker: 'Alex Rivera',
+                modality: 'statement',
+                text: 'Chunk two substantive statement.',
+                context: null,
+                owner: null,
+                dueText: null,
+                explicitCommitment: null,
+                utteranceIds: ['u003'],
+              },
+            ],
+          },
+        ],
+        unclearSpans: [],
+      };
+    },
+  });
+
+  const recovered = await generateMeetingMinutes({
+    transcript: { sessionId: 'recover_1788990000000', utterances },
+    model: recoverModel,
+    modelSpec: 'apple:system',
+    chunkChars: 600,
+    overlapTurns: 1,
+  });
+
+  assert.equal(chunk1Prompts.length, 2);
+  assert.ok(chunk1Prompts[0].includes('### PRIOR CONTEXT'));
+  assert.equal(chunk1Prompts[1].includes('### PRIOR CONTEXT'), false);
+  assert.match(
+    chunk1Prompts[1],
+    /Extract the key technical statements, questions, or decisions from these turns and cite exact \[u###\] IDs present in this chunk\./,
+  );
+  assert.equal(recovered.warnings.length, 0);
+  const recoveredTexts = recovered.minutes.sections.flatMap((s) => s.items.map((i) => i.text));
+  assert.ok(recoveredTexts.includes('Recovered substantive decision from chunk one.'));
+  const recoveredItem = recovered.minutes.sections
+    .flatMap((s) => s.items)
+    .find((i) => i.text.includes('Recovered substantive decision'));
+  assert.equal(recoveredItem.speaker, 'Sam Lee'); // Backfilled from u002!
+
+  // 2. Persistent 0-item >=40-word chunk emits structured empty_substantive_chunk warning,
+  //    while <40-word non-backchannel chunk does NOT retry or warn.
+  const warnProgress = [];
+  const { model: alwaysEmptyModel, calls: emptyCalls } = makeMockLanguageModel({
+    provider: 'apple',
+    modelId: 'system',
+    responder: async () => ({ sections: [], unclearSpans: [] }),
+  });
+
+  const persistentEmpty = await generateMeetingMinutes({
+    transcript: {
+      sessionId: 'empty-warn_1788990000000',
+      utterances: [
+        { speaker: 'Alex Rivera', timestamp: '10:00:00', text: buildSentenceRun(3, 20) }, // u001 >=40w
+      ],
+    },
+    model: alwaysEmptyModel,
+    modelSpec: 'apple:system',
+    onProgress: (ev) => {
+      if (ev.stage === 'warning') warnProgress.push(ev);
+    },
+  });
+  assert.equal(emptyCalls.length, 2); // Initial + 1 retry only
+  assert.equal(persistentEmpty.warnings.length, 1);
+  assert.equal(persistentEmpty.warnings[0].chunkIndex, 0);
+  assert.deepEqual(persistentEmpty.warnings[0].utteranceIds, ['u001']);
+  assert.equal(persistentEmpty.warnings[0].reason, 'empty_substantive_chunk');
+  assert.match(persistentEmpty.warnings[0].message, /0 valid items/);
+  assert.equal(warnProgress.length, 1);
+
+  const { model: shortEmptyModel, calls: shortCalls } = makeMockLanguageModel({
+    provider: 'apple',
+    modelId: 'system',
+    responder: async () => ({ sections: [], unclearSpans: [] }),
+  });
+  const shortRes = await generateMeetingMinutes({
+    transcript: {
+      sessionId: 'short-ok_1788990000000',
+      utterances: [
+        { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'Hey everyone, good morning, can you hear me okay today?' }, // 10w < 40w
+      ],
+    },
+    model: shortEmptyModel,
+    modelSpec: 'apple:system',
+  });
+  assert.equal(shortCalls.length, 1);
+  assert.equal(shortRes.warnings.length, 0);
+});
+
+test('Stage 1 prompt shares strict glossary filtering and polysemous grouping: suppresses "remote"->Remote, FP->Flight Phase, US->United States, groups CI', () => {
+  const chunkPrompt = buildMinutesChunkPrompt(
+    {
+      overlapTurns: [],
+      turns: [
+        {
+          utteranceIds: ['u001'],
+          timestamp: '10:00:00',
+          speaker: 'Alex Rivera',
+          text: 'We discussed remote execution, FP, US metrics, CI pipelines, and fast wreck.',
+        },
+      ],
+      glossaryMatches: [
+        {
+          canonical: 'Remote',
+          abbreviation: 'Remote',
+          definition: 'Remote host',
+          matchedSpan: 'remote',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Flight Phase',
+          abbreviation: 'FP',
+          definition: 'Phase of flight',
+          matchedSpan: 'FP',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'United States',
+          abbreviation: 'US',
+          definition: 'Country in North America',
+          matchedSpan: 'US',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Continuous Integration',
+          abbreviation: 'CI',
+          definition: 'Automated build pipeline',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Configuration Index',
+          abbreviation: 'CI',
+          definition: 'Release manifest',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Configuration Item',
+          abbreviation: 'CI',
+          definition: 'Tracked artifact',
+          matchedSpan: 'CI',
+          matchSource: 'exact',
+          utteranceIds: ['u001'],
+        },
+        {
+          canonical: 'Fast Request Framework',
+          abbreviation: 'FastReq',
+          definition: 'Request framework',
+          matchedSpan: 'fast wreck',
+          matchSource: 'phonetic',
+          utteranceIds: ['u001'],
+        },
+      ],
+    },
+    { title: 'Stage 1 Glossary Hygiene', participants: ['Alex Rivera'] },
+  );
+
+  assert.equal(chunkPrompt.includes('Remote'), false);
+  assert.equal(chunkPrompt.includes('Flight Phase'), false);
+  assert.equal(chunkPrompt.includes('United States'), false);
+  assert.ok(
+    chunkPrompt.includes(
+      '- "CI" -> pick ONLY the meaning matching this meeting\'s context: **Continuous Integration** | **Configuration Index** | **Configuration Item**',
+    ),
+  );
+  assert.equal(chunkPrompt.includes('"CI" -> **Continuous Integration**'), false);
+  assert.match(chunkPrompt, /"fast wreck" -> \*\*Fast Request Framework\*\* \(FastReq\)/);
+});
+
+test('Stage 1 prompt supports --preset (interview/review/1on1/auto), tightens Rule 2 action commitment & Rule 6 verbatim unclear terms, and CLI passes --preset', async () => {
+  const helpRes = await runCliSubprocess(['--help']);
+  assert.equal(helpRes.code, 0);
+  assert.match(helpRes.stdout, /--preset <name>/);
+
+  const interviewPrompt = buildMinutesSystemPrompt({ preset: 'interview' });
+  assert.match(interviewPrompt, /Preset \(interview\):/);
+  assert.match(interviewPrompt, /candidate negative signals/i);
+  assert.match(interviewPrompt, /uncertainty\/hedging/i);
+  assert.match(interviewPrompt, /I'm not too sure/);
+  assert.match(interviewPrompt, /just slightly/);
+  assert.match(interviewPrompt, /incorrect technical assumptions/i);
+  assert.match(interviewPrompt, /how candidates justify design choices/i);
+  assert.match(interviewPrompt, /arbitrary or hard-coded heuristics/i);
+  assert.match(interviewPrompt, /interviewer hints/i);
+  assert.match(interviewPrompt, /compress extended interviewer side-anecdotes/i);
+
+  const reviewPrompt = buildMinutesSystemPrompt({ preset: 'review' });
+  assert.match(reviewPrompt, /Preset \(review\):/);
+  assert.match(reviewPrompt, /decision\/failover criteria/i);
+  assert.match(reviewPrompt, /architecture and naming trade-offs/i);
+  assert.match(reviewPrompt, /design questions together with their answers/i);
+
+  const oneOnOnePrompt = buildMinutesSystemPrompt({ preset: '1on1' });
+  assert.match(oneOnOnePrompt, /Preset \(1on1\):/);
+  assert.match(oneOnOnePrompt, /mentoring\/process coaching blocks/i);
+  assert.match(oneOnOnePrompt, /strategic\/architectural rationale monologues/i);
+  assert.match(oneOnOnePrompt, /scheduled follow-up milestones/i);
+  assert.match(oneOnOnePrompt, /team\/ownership rosters/i);
+  assert.match(oneOnOnePrompt, /do NOT silently skip multi-minute contiguous blocks/i);
+  assert.match(oneOnOnePrompt, /multi-turn architectural divergence critiques/i);
+
+  const autoPrompt = buildMinutesSystemPrompt({ preset: 'auto' });
+  assert.match(autoPrompt, /Preset \(auto\):/);
+  assert.match(autoPrompt, /mentoring\/process coaching blocks/i);
+  assert.match(autoPrompt, /do NOT silently skip multi-minute contiguous blocks/i);
+
+  // Rule 2 & Rule 6 tightening
+  assert.match(autoPrompt, /third-party\/non-attendee mentions without participant agreement/i);
+  assert.match(autoPrompt, /one-sided suggestions where the named person pivots without confirming/i);
+  assert.match(autoPrompt, /gives no verbal acceptance/i);
+  assert.match(autoPrompt, /closing sign-off reiterations/i);
+  assert.match(autoPrompt, /non-MVP.*post-MVP.*follow-up might/i);
+  assert.match(autoPrompt, /preserve the deferral qualifier verbatim in item\.text/i);
+  assert.match(autoPrompt, /NEVER write unverified repository slugs, company\/vendor names, or invented acronym expansions into item\.text/i);
+  assert.match(autoPrompt, /\*-software/);
+  assert.match(autoPrompt, /Preserve the spoken\/uncertain phrase verbatim in item\.text/i);
+  assert.match(autoPrompt, /unclearSpans\.candidates/i);
+  assert.match(autoPrompt, /paradoxical ASR splits/i);
+  assert.match(autoPrompt, /non-board.*onboard/i);
+
+  assert.throws(() => buildMinutesSystemPrompt({ preset: 'nonexistent-preset' }), /Invalid summarize preset/);
+
+  // CLI --preset interview threads through to generateMeetingMinutes system prompt
+  const { model, calls } = makeMockLanguageModel({
+    provider: 'local',
+    modelId: 'default',
+    responder: async () => ({
+      sections: [
+        {
+          heading: 'Technical Screen',
+          items: [
+            {
+              id: 'i1',
+              speaker: 'Sam Lee',
+              modality: 'statement',
+              text: 'Sam Lee expressed uncertainty about lock ordering.',
+              context: null,
+              owner: null,
+              dueText: null,
+              explicitCommitment: null,
+              utteranceIds: ['u001'],
+            },
+          ],
+        },
+      ],
+      unclearSpans: [],
+    }),
+  });
+
+  const stdin = Readable.from([
+    JSON.stringify({
+      sessionId: 'preset-cli_1788990000000',
+      title: 'Candidate Technical Interview',
+      utterances: [
+        {
+          speaker: 'Sam Lee',
+          timestamp: '10:00:00',
+          text: 'I am not too sure how mutex ordering interacts with async tasks.',
+        },
+      ],
+    }),
+  ]);
+  const stdout = makeCaptureStream();
+  const stderr = makeCaptureStream();
+
+  const code = await runMeetingMinutesCli(
+    ['--in', '-', '--preset', 'interview', '--json'],
+    { stdin, stdout: stdout.stream, stderr: stderr.stream, model },
+  );
+  assert.equal(code, 0);
+  assert.equal(calls.length, 1);
+  const sysText = calls[0].prompt.find((m) => m.role === 'system')?.content || '';
+  assert.match(sysText, /Preset \(interview\):/);
 });

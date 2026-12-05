@@ -588,15 +588,11 @@ export async function fingerprintGlossaryInputs({
   confusionPairsInfo,
   homeDir = os.homedir(),
   env = process.env,
-  engineVersion = 'glossary-index-v1',
+  engineVersion = 'glossary-index-v4',
 }) {
   const hash = crypto.createHash('sha256');
   hash.update(`${engineVersion}\n`);
   hash.update(`confusion:${confusionPairsInfo.path}:${confusionPairsInfo.sha256}\n`);
-
-  if (calendar) {
-    hash.update(`calendar:${JSON.stringify(calendar)}\n`);
-  }
 
   const preloadedCommandResults = new Map();
   const resolvedSources = [];
@@ -632,8 +628,17 @@ export async function fingerprintGlossaryInputs({
     }
   }
 
+  const baseSourceHash = hash.digest('hex');
+  const sourceHash = calendar
+    ? crypto
+        .createHash('sha256')
+        .update(`${baseSourceHash}\ncalendar:${JSON.stringify(calendar)}\n`)
+        .digest('hex')
+    : baseSourceHash;
+
   return {
-    sourceHash: hash.digest('hex'),
+    baseSourceHash,
+    sourceHash,
     resolvedSources,
     preloadedCommandResults,
   };
