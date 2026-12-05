@@ -31,9 +31,9 @@ With the `meeting-enrich` Obsidian plugin installed (`meet-sink plugin install -
 - **Manual-Edit Protection**: If you manually edit `-summary.md`, enrichment stages a candidate preview instead of overwriting and displays a `Review & Apply…` banner to compare and optionally archive your edit under `_artifacts/revisions/` before applying.
 - **`Meetings.base`**: Installed in your meetings folder on `meet-sink plugin install`, giving you a native Obsidian Bases table of all meeting notes (excluding `_artifacts/`).
 
-### 3. Standalone Unix CLI Pipeline
+### 3. Standalone Modular CLI Pipeline
 
-Every enrichment stage in `packages/meeting-enrich` is a composable Unix CLI reading files or stdin (`--in -`) and writing validated JSON schemas or Markdown:
+Every enrichment stage in `packages/meeting-enrich` is a composable modular CLI reading files or stdin (`--in -`) and writing validated JSON schemas or Markdown:
 
 ```bash
 meeting-calendar match --in session-transcript.json --out calendar.v1.json
@@ -161,7 +161,7 @@ Reload Obsidian (or enable Community Plugins if disabled) and open any meeting n
 
 - **For Users**
   - [Obsidian Sink & Plugin Reference](./docs/obsidian-and-sink.md) — 3-file vault layout, `meet-sink` CLI/config/HTTP API, and Obsidian in-note controls
-  - [Enrichment Pipeline & CLIs](./docs/enrichment-pipeline.md) — Unix CLI reference, phonetic glossary matching, models (`local`, `apple:system`, cloud), read-only ACP linking, and caching
+  - [Enrichment Pipeline & CLIs](./docs/enrichment-pipeline.md) — Modular CLI reference, phonetic glossary matching, models (`local`, `apple:system`, cloud), read-only ACP linking, and caching
 - **For Developers**
   - [Architecture](./docs/architecture.md) — 3-stage topology, file ownership, workspace boundaries, and security model
   - [Development & Testing](./docs/development.md) — Workspace layout, `npm run check`, CDP / `agent-browser` loop, fixtures, and hygiene rules

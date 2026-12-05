@@ -1,6 +1,6 @@
 # Enrichment Pipeline (`packages/meeting-enrich`)
 
-`packages/meeting-enrich` implements a modular, schema-validated enrichment pipeline over Google Meet transcripts. Each stage runs either as a standalone Unix CLI (`--in` / `--out` / `--json`) or as part of the `meeting-enrich` DAG orchestrator.
+`packages/meeting-enrich` implements a modular, schema-validated enrichment pipeline over Google Meet transcripts. Each stage runs either as a standalone modular CLI (`--in` / `--out` / `--json`) or as part of the `meeting-enrich` DAG orchestrator.
 
 ---
 
