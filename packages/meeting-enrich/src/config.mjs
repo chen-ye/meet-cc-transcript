@@ -52,10 +52,25 @@ export const DEFAULT_ENRICH_CONFIG = Object.freeze({
     timeoutMs: 120000,
     maxVerified: 10,
     maxPossibleRelated: 3,
+    allowedReadRoots: [],
   },
   glossary: {
     sources: [],
     confusionPairsPath: '',
+    implicit: {
+      enabled: false,
+      vault: true,
+      workspaceRoots: [],
+      calendarWindowDays: 14,
+      maxMatchedNotes: 5,
+      confluence: {
+        enabled: false,
+        urlEnv: 'CONFLUENCE_URL',
+        usernameEnv: 'CONFLUENCE_USERNAME',
+        tokenEnv: 'CONFLUENCE_API_TOKEN',
+        timeoutMs: 4000,
+      },
+    },
   },
   calendar: {
     gwsCommand: 'gws',
@@ -173,6 +188,75 @@ function normalizeCustomProviders(rawCustom, env) {
     };
   }
   return out;
+}
+
+function normalizePathList(rawList, homeDir) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of rawList) {
+    if (typeof entry !== 'string' || !entry.trim()) continue;
+    const expanded = expandHomePath(entry, homeDir);
+    if (expanded && !seen.has(expanded)) {
+      seen.add(expanded);
+      out.push(expanded);
+    }
+  }
+  return out;
+}
+
+function normalizeConfluenceImplicitConfig(rawConfluence) {
+  const conf =
+    rawConfluence && typeof rawConfluence === 'object' && !Array.isArray(rawConfluence)
+      ? rawConfluence
+      : {};
+  const defaults = DEFAULT_ENRICH_CONFIG.glossary.implicit.confluence;
+  return {
+    enabled: typeof conf.enabled === 'boolean' ? conf.enabled : defaults.enabled,
+    urlEnv:
+      typeof conf.urlEnv === 'string' && conf.urlEnv.trim()
+        ? conf.urlEnv.trim()
+        : defaults.urlEnv,
+    usernameEnv:
+      typeof conf.usernameEnv === 'string' && conf.usernameEnv.trim()
+        ? conf.usernameEnv.trim()
+        : defaults.usernameEnv,
+    tokenEnv:
+      typeof conf.tokenEnv === 'string' && conf.tokenEnv.trim()
+        ? conf.tokenEnv.trim()
+        : defaults.tokenEnv,
+    timeoutMs:
+      typeof conf.timeoutMs === 'number' &&
+      Number.isFinite(conf.timeoutMs) &&
+      conf.timeoutMs > 0
+        ? Math.floor(conf.timeoutMs)
+        : defaults.timeoutMs,
+  };
+}
+
+function normalizeGlossaryImplicitConfig(rawImplicit, homeDir) {
+  const imp = rawImplicit && typeof rawImplicit === 'object' && !Array.isArray(rawImplicit)
+    ? rawImplicit
+    : {};
+  const defaults = DEFAULT_ENRICH_CONFIG.glossary.implicit;
+  return {
+    enabled: typeof imp.enabled === 'boolean' ? imp.enabled : defaults.enabled,
+    vault: typeof imp.vault === 'boolean' ? imp.vault : defaults.vault,
+    workspaceRoots: normalizePathList(imp.workspaceRoots, homeDir),
+    calendarWindowDays:
+      typeof imp.calendarWindowDays === 'number' &&
+      Number.isFinite(imp.calendarWindowDays) &&
+      imp.calendarWindowDays >= 0
+        ? Math.floor(imp.calendarWindowDays)
+        : defaults.calendarWindowDays,
+    maxMatchedNotes:
+      typeof imp.maxMatchedNotes === 'number' &&
+      Number.isInteger(imp.maxMatchedNotes) &&
+      imp.maxMatchedNotes >= 0
+        ? imp.maxMatchedNotes
+        : defaults.maxMatchedNotes,
+    confluence: normalizeConfluenceImplicitConfig(imp.confluence),
+  };
 }
 
 function normalizeGlossarySources(rawSources, homeDir) {
@@ -341,6 +425,7 @@ export function normalizeEnrichConfig(
         linkRaw.maxPossibleRelated >= 0
           ? linkRaw.maxPossibleRelated
           : DEFAULT_ENRICH_CONFIG.link.maxPossibleRelated,
+      allowedReadRoots: normalizePathList(linkRaw.allowedReadRoots, homeDir),
     },
     glossary: {
       sources: normalizeGlossarySources(glossaryRaw.sources, homeDir),
@@ -350,6 +435,7 @@ export function normalizeEnrichConfig(
           : typeof input.confusionPairsPath === 'string' && input.confusionPairsPath.trim()
             ? expandHomePath(input.confusionPairsPath, homeDir)
             : '',
+      implicit: normalizeGlossaryImplicitConfig(glossaryRaw.implicit, homeDir),
     },
     calendar: {
       gwsCommand:
@@ -369,7 +455,7 @@ export function normalizeEnrichConfig(
  * logging or returning config metadata over HTTP.
  */
 export function redactEnrichConfig(config) {
-  const SECRET_KEY_RE = /(apiKey|authToken|token|secret|password|authorization|x-api-key)/i;
+  const SECRET_KEY_RE = /(?:apiKey|authToken|secret|password|authorization|x-api-key|token(?!Env$))/i;
   function visit(node, keyName = '') {
     if (Array.isArray(node)) {
       return node.map((item) => visit(item));

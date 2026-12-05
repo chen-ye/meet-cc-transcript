@@ -624,6 +624,112 @@ function sortAdjacentCitationRun(run, singleRe, idExtractRe) {
   return items.map((x) => x.cite).join(', ');
 }
 
+const MAX_CITATIONS_PER_BULLET = 4;
+const FORMATTED_CITE_TOKEN_SOURCE =
+  '(?:\\[\\[[^\\]\\n#]+#\\^u\\d+\\|[^\\]\\n]+\\]\\]|\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\s+\\^u\\d+\\])';
+
+function selectRepresentativeIndices(count, maxKeep = MAX_CITATIONS_PER_BULLET) {
+  if (count <= maxKeep) return Array.from({ length: count }, (_, i) => i);
+  const picked = new Set([0, count - 1]);
+  for (let k = 1; k < maxKeep - 1; k += 1) {
+    picked.add(Math.round((k * (count - 1)) / (maxKeep - 1)));
+  }
+  for (let i = 1; i < count - 1 && picked.size < maxKeep; i += 1) {
+    picked.add(i);
+  }
+  return [...picked].toSorted((a, b) => a - b);
+}
+
+function capCitationsInMarkdown(markdown, maxPerBullet = MAX_CITATIONS_PER_BULLET) {
+  if (typeof markdown !== 'string' || !markdown) return '';
+  const citeTokenRe = new RegExp(FORMATTED_CITE_TOKEN_SOURCE, 'g');
+  const adjacentRunRe = new RegExp(
+    `${FORMATTED_CITE_TOKEN_SOURCE}(?:\\s*[,;]\\s*${FORMATTED_CITE_TOKEN_SOURCE}){${maxPerBullet},}`,
+    'g',
+  );
+  let inFence = false;
+  return markdown
+    .split('\n')
+    .map((line) => {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+
+      const isBullet = /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
+      const segments = line.split(/(`[^`\n]+`)/g);
+
+      if (isBullet) {
+        const allCites = [];
+        for (let i = 0; i < segments.length; i += 1) {
+          if (i % 2 === 1) continue;
+          let m;
+          citeTokenRe.lastIndex = 0;
+          while ((m = citeTokenRe.exec(segments[i])) !== null) {
+            allCites.push({ segIdx: i, start: m.index, end: m.index + m[0].length, text: m[0] });
+          }
+        }
+        if (allCites.length > maxPerBullet) {
+          const keepIdxSet = new Set(selectRepresentativeIndices(allCites.length, maxPerBullet));
+          for (let i = 0; i < segments.length; i += 1) {
+            if (i % 2 === 1) continue;
+            const segCites = allCites
+              .map((c, globalIdx) => ({ ...c, globalIdx }))
+              .filter((c) => c.segIdx === i);
+            if (segCites.length === 0) continue;
+            let rebuilt = '';
+            let cursor = 0;
+            for (const c of segCites) {
+              const before = segments[i].slice(cursor, c.start);
+              if (keepIdxSet.has(c.globalIdx)) {
+                rebuilt += before + c.text;
+              } else {
+                rebuilt += before.replace(/\s*[,;]\s*$/, '');
+              }
+              cursor = c.end;
+            }
+            rebuilt += segments[i].slice(cursor);
+            segments[i] = rebuilt;
+          }
+          return segments.join('');
+        }
+      }
+
+      for (let i = 0; i < segments.length; i += 1) {
+        if (i % 2 === 1) continue;
+        segments[i] = segments[i].replace(adjacentRunRe, (run) => {
+          const matches = run.match(citeTokenRe) || [];
+          if (matches.length <= maxPerBullet) return run;
+          const keepIndices = selectRepresentativeIndices(matches.length, maxPerBullet);
+          return keepIndices.map((idx) => matches[idx]).join(', ');
+        });
+      }
+      return segments.join('');
+    })
+    .join('\n');
+}
+
+function collectRemainingValidCitations(markdown, utteranceById) {
+  const remaining = [];
+  const seen = new Set();
+  const codeProtected = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  const re = /(?:\[\[[^\]\n#]+#\^(u\d+)\|[^\]\n]+\]\]|\[\d{1,2}:\d{2}(?::\d{2})?\s+\^(u\d+)\])/gi;
+  for (let i = 0; i < codeProtected.length; i += 1) {
+    if (i % 2 === 1) continue;
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(codeProtected[i])) !== null) {
+      const uid = (m[1] || m[2] || '').toLowerCase();
+      if (uid && utteranceById.has(uid) && !seen.has(uid)) {
+        seen.add(uid);
+        remaining.push(uid);
+      }
+    }
+  }
+  return remaining;
+}
+
 /**
  * Validate every `^u###` citation in the summary against canonical utterances,
  * repairing malformed/nested/multi-ID LLM citations, deduplicating repeated IDs
@@ -913,11 +1019,14 @@ export function validateAndFormatCitations(
       ),
   );
 
+  out = capCitationsInMarkdown(out, MAX_CITATIONS_PER_BULLET);
   out = cleanupOrphanedCitationPunctuation(out);
+
+  const finalValidCitations = collectRemainingValidCitations(out, utteranceById);
 
   return {
     markdown: out,
-    validCitations: [...new Set(validCitations)],
+    validCitations: finalValidCitations.length > 0 ? finalValidCitations : [...new Set(validCitations)],
     droppedCitations: [...new Set(droppedCitations)],
   };
 }

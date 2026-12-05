@@ -12,6 +12,13 @@ export const CalendarAttendeeSchema = z.object({
   self: z.boolean(),
 });
 
+export const CalendarAttachmentSchema = z.object({
+  title: z.string().nullable(),
+  fileUrl: z.string().nullable(),
+  fileId: z.string().nullable(),
+  mimeType: z.string().nullable(),
+});
+
 export const CalendarV1Schema = z.object({
   schemaVersion: z.literal('calendar.v1'),
   matched: z.boolean(),
@@ -24,5 +31,8 @@ export const CalendarV1Schema = z.object({
   organizer: CalendarPersonSchema.nullable(),
   attendees: z.array(CalendarAttendeeSchema),
   description: z.string().nullable(),
+  htmlLink: z.string().nullable(),
+  location: z.string().nullable(),
+  attachments: z.array(CalendarAttachmentSchema),
   links: z.array(z.string()),
 });

@@ -1335,7 +1335,14 @@ export function parseSummarySections(markdown) {
     }
 
     const trimmed = line.trim();
-    if (!trimmed || /^---+$/.test(trimmed) || /^See \[\[.*Detailed Minutes/.test(trimmed)) continue;
+    if (
+      !trimmed ||
+      /^---+$/.test(trimmed) ||
+      /^See \[\[.*Detailed Minutes/.test(trimmed) ||
+      /^%%\s*mt:(?:begin|end)\s+[a-z0-9-]+\s*%%$/i.test(trimmed)
+    ) {
+      continue;
+    }
 
     if (section === 'decisions') {
       const bm = /^(?:[-*+]|\d+[.)])\s+(.+)$/.exec(trimmed);
@@ -1627,6 +1634,58 @@ export function scoreMeetingOutput({
   const importantTurnCoverage =
     importantIndices.length > 0 ? coveredImportantCount / importantIndices.length : null;
 
+  // 6. Decision & Action utterance-ID overlap within +/- 2 turns (AMI decisionUtteranceIds / actionUtteranceIds)
+  const gtDecisionUtteranceIds = Array.isArray(groundTruth?.decisionUtteranceIds)
+    ? groundTruth.decisionUtteranceIds
+    : gtDecisions.map((d) => d?.utteranceId).filter(Boolean);
+  const gtActionUtteranceIds = Array.isArray(groundTruth?.actionUtteranceIds)
+    ? groundTruth.actionUtteranceIds
+    : gtActions.map((a) => a?.utteranceId).filter(Boolean);
+
+  const gtDecisionIndices = gtDecisionUtteranceIds
+    .map(parseUtteranceIndex)
+    .filter((n) => Number.isInteger(n));
+  const gtActionIndices = gtActionUtteranceIds
+    .map(parseUtteranceIndex)
+    .filter((n) => Number.isInteger(n));
+
+  const hasSummaryText = typeof summaryMarkdown === 'string' && summaryMarkdown.trim().length > 0;
+  const predDecisionIds = hasSummaryText
+    ? sections.decisions.flatMap((d) => d.citationIds || [])
+    : minutesItemsFlat
+        .filter((it) => it?.modality === 'decision')
+        .flatMap((it) => it.utteranceIds || []);
+  const predActionIds = hasSummaryText
+    ? sections.actionItems.flatMap((a) => a.citationIds || [])
+    : minutesItemsFlat
+        .filter((it) => it?.modality === 'action')
+        .flatMap((it) => it.utteranceIds || []);
+
+  const predDecisionIndices = [...new Set(predDecisionIds)]
+    .map(parseUtteranceIndex)
+    .filter((n) => Number.isInteger(n));
+  const predActionIndices = [...new Set(predActionIds)]
+    .map(parseUtteranceIndex)
+    .filter((n) => Number.isInteger(n));
+
+  let coveredDecisionUtteranceCount = 0;
+  for (const gtIdx of gtDecisionIndices) {
+    if (predDecisionIndices.some((predIdx) => Math.abs(predIdx - gtIdx) <= 2)) {
+      coveredDecisionUtteranceCount += 1;
+    }
+  }
+  let coveredActionUtteranceCount = 0;
+  for (const gtIdx of gtActionIndices) {
+    if (predActionIndices.some((predIdx) => Math.abs(predIdx - gtIdx) <= 2)) {
+      coveredActionUtteranceCount += 1;
+    }
+  }
+
+  const decisionUtteranceOverlap =
+    gtDecisionIndices.length > 0 ? coveredDecisionUtteranceCount / gtDecisionIndices.length : null;
+  const actionUtteranceOverlap =
+    gtActionIndices.length > 0 ? coveredActionUtteranceCount / gtActionIndices.length : null;
+
   return {
     dataset: groundTruth?.dataset || 'unknown',
     meetingId: groundTruth?.meetingId || 'unknown',
@@ -1679,6 +1738,12 @@ export function scoreMeetingOutput({
       citationGroundingPrecision,
       coveredImportantCount,
       importantTurnCoverage,
+      decisionUtteranceCount: gtDecisionIndices.length,
+      coveredDecisionUtteranceCount,
+      decisionUtteranceOverlap,
+      actionUtteranceCount: gtActionIndices.length,
+      coveredActionUtteranceCount,
+      actionUtteranceOverlap,
     },
   };
 }
@@ -1718,6 +1783,10 @@ function summarizeGroup(items) {
   let alignedCitedCount = 0;
   let importantTurnCount = 0;
   let coveredImportantCount = 0;
+  let decisionUtteranceCount = 0;
+  let coveredDecisionUtteranceCount = 0;
+  let actionUtteranceCount = 0;
+  let coveredActionUtteranceCount = 0;
 
   for (const s of items) {
     validCitationsTotal += s.hygiene.validCitationsCount;
@@ -1744,6 +1813,10 @@ function summarizeGroup(items) {
     alignedCitedCount += s.grounding.alignedCitedCount;
     importantTurnCount += s.grounding.importantTurnCount;
     coveredImportantCount += s.grounding.importantTurnCoverage !== null ? s.grounding.coveredImportantCount : 0;
+    decisionUtteranceCount += s.grounding.decisionUtteranceCount || 0;
+    coveredDecisionUtteranceCount += s.grounding.coveredDecisionUtteranceCount || 0;
+    actionUtteranceCount += s.grounding.actionUtteranceCount || 0;
+    coveredActionUtteranceCount += s.grounding.coveredActionUtteranceCount || 0;
   }
 
   return {
@@ -1786,6 +1859,12 @@ function summarizeGroup(items) {
       importantTurnCount,
       coveredImportantCount,
       importantTurnCoverage: ratio(coveredImportantCount, importantTurnCount),
+      decisionUtteranceCount,
+      coveredDecisionUtteranceCount,
+      decisionUtteranceOverlap: ratio(coveredDecisionUtteranceCount, decisionUtteranceCount),
+      actionUtteranceCount,
+      coveredActionUtteranceCount,
+      actionUtteranceOverlap: ratio(coveredActionUtteranceCount, actionUtteranceCount),
     },
   };
 }
@@ -1803,8 +1882,8 @@ export function renderScorecardMarkdown(scorecard) {
     '',
     '## Aggregate Metrics',
     '',
-    '| Scope | Meetings | Valid Cites | Dropped Cites | Malformed Cites | Malformed Checkboxes | Speaker Null Rate | Decision Recall | Action Recall | Owner Acc | Hard-Neg FP Rate | Citation Grounding (+/-2) |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    '| Scope | Meetings | Valid Cites | Dropped Cites | Malformed Cites | Malformed Checkboxes | Speaker Null Rate | Decision Recall | Action Recall | Owner Acc | Hard-Neg FP Rate | Citation Grounding (+/-2) | Dec Utt Overlap (+/-2) | Act Utt Overlap (+/-2) |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
   ];
 
   const rows = [
@@ -1814,20 +1893,20 @@ export function renderScorecardMarkdown(scorecard) {
 
   for (const [name, g] of rows) {
     lines.push(
-      `| ${name} | ${g.meetings} | ${g.hygiene.validCitationsTotal} | ${g.hygiene.droppedCitationsTotal} | ${g.hygiene.malformedCitationTotal} | ${g.hygiene.malformedCheckboxTotal} | ${fmtPct(g.hygiene.speakerNullRate)} | ${fmtPct(g.extraction.decisionRecall)} | ${fmtPct(g.extraction.actionRecall)} | ${fmtPct(g.extraction.summaryOwnerAccuracy)} | ${fmtPct(g.hardNegatives.falsePositiveRate)} | ${fmtPct(g.grounding.citationGroundingPrecision)} |`,
+      `| ${name} | ${g.meetings} | ${g.hygiene.validCitationsTotal} | ${g.hygiene.droppedCitationsTotal} | ${g.hygiene.malformedCitationTotal} | ${g.hygiene.malformedCheckboxTotal} | ${fmtPct(g.hygiene.speakerNullRate)} | ${fmtPct(g.extraction.decisionRecall)} | ${fmtPct(g.extraction.actionRecall)} | ${fmtPct(g.extraction.summaryOwnerAccuracy)} | ${fmtPct(g.hardNegatives.falsePositiveRate)} | ${fmtPct(g.grounding.citationGroundingPrecision)} | ${fmtPct(g.grounding.decisionUtteranceOverlap)} | ${fmtPct(g.grounding.actionUtteranceOverlap)} |`,
     );
   }
 
   lines.push('', '## Per-Meeting Breakdown', '');
   lines.push(
-    '| Dataset | Meeting | Mode | Valid Cites | Dropped | Malformed | Null Spk | Dec Recall | Act Recall | Owner Acc | HN FP | Grounding (+/-2) |',
+    '| Dataset | Meeting | Mode | Valid Cites | Dropped | Malformed | Null Spk | Dec Recall | Act Recall | Owner Acc | HN FP | Grounding (+/-2) | Dec Utt (+/-2) | Act Utt (+/-2) |',
   );
-  lines.push('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+  lines.push('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
 
   for (const m of scorecard.meetings || []) {
     const malformed = m.hygiene.malformedCitationCount + m.hygiene.malformedCheckboxCount;
     lines.push(
-      `| ${m.dataset} | ${m.meetingId} | ${m.mode} | ${m.hygiene.validCitationsCount} | ${m.hygiene.droppedCitationsCount} | ${malformed} | ${fmtPct(m.hygiene.speakerNullRate)} | ${fmtPct(m.extraction.decisionRecall)} | ${fmtPct(m.extraction.actionRecall)} | ${fmtPct(m.extraction.summaryOwnerAccuracy)} | ${fmtPct(m.hardNegatives.falsePositiveRate)} | ${fmtPct(m.grounding.citationGroundingPrecision)} |`,
+      `| ${m.dataset} | ${m.meetingId} | ${m.mode} | ${m.hygiene.validCitationsCount} | ${m.hygiene.droppedCitationsCount} | ${malformed} | ${fmtPct(m.hygiene.speakerNullRate)} | ${fmtPct(m.extraction.decisionRecall)} | ${fmtPct(m.extraction.actionRecall)} | ${fmtPct(m.extraction.summaryOwnerAccuracy)} | ${fmtPct(m.hardNegatives.falsePositiveRate)} | ${fmtPct(m.grounding.citationGroundingPrecision)} | ${fmtPct(m.grounding.decisionUtteranceOverlap)} | ${fmtPct(m.grounding.actionUtteranceOverlap)} |`,
     );
   }
 

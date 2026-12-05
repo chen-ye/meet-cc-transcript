@@ -8,8 +8,15 @@ import { loadEnrichConfig } from '../config.mjs';
 import { normalizeTranscriptInput } from '../input.mjs';
 import { GlossaryV1Schema } from '../schemas/glossary.mjs';
 import {
+  ENTITY_TYPE_RANK,
+  SOURCE_TIER_RANK,
   extractCalendarTerms,
+  extractDocumentTerms,
+  extractVaultImplicitContext,
+  extractWorkspaceTerms,
+  fetchConfluenceImplicitTerms,
   fingerprintGlossaryInputs,
+  isAllEnglishImplicitPhrase,
   learnConfusionPair,
   loadAllGlossaryTerms,
   loadConfusionPairs,
@@ -209,16 +216,25 @@ function tokenizeUtterance(text) {
   return tokens;
 }
 
-function findBoundaryMatch(text, needle, { caseSensitive = false } = {}) {
+function findBoundaryMatch(text, needle, { caseSensitive = false, predicate = null } = {}) {
   if (!text || !needle) return null;
   const escaped = escapeRegExp(needle.trim()).replace(/\s+/g, '\\s+');
-  const flags = caseSensitive ? '' : 'i';
+  const flags = `${caseSensitive ? '' : 'i'}${predicate ? 'g' : ''}`;
   const re = new RegExp(
     `(?<![A-Za-z0-9])(?<![A-Za-z0-9]-)${escaped}(?![A-Za-z0-9]|-[A-Za-z0-9])`,
     flags,
   );
-  const m = re.exec(text);
-  return m ? m[0] : null;
+  if (!predicate) {
+    const m = re.exec(text);
+    return m ? m[0] : null;
+  }
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (predicate(m[0])) {
+      return m[0];
+    }
+  }
+  return null;
 }
 
 function isPluralizedAllCapsAcronym(str) {
@@ -410,9 +426,18 @@ export async function buildOrLoadGlossaryIndex({
   configPath,
   sources = null,
   calendar = null,
+  transcript = null,
   confusionPairsPath,
   cacheDir = null,
   noCache = false,
+  implicit = null,
+  vaultDir = '',
+  excludeNotePaths = [],
+  workspaceRoots = null,
+  relatedCalendarTerms = [],
+  attachedDocs = [],
+  confluenceTerms = null,
+  fetchImpl = globalThis.fetch,
   env = process.env,
   homeDir = os.homedir(),
   onPhonemize = null,
@@ -426,6 +451,88 @@ export async function buildOrLoadGlossaryIndex({
   const effectiveSources = Array.isArray(sources) ? sources : activeConfig.glossary?.sources || [];
   const effectiveCacheDir = cacheDir || activeConfig.cacheDir || path.join(homeDir, '.cache', 'meeting-enrich');
 
+  const cfgImplicit = activeConfig.glossary?.implicit || {};
+  const overrideImplicit = implicit && typeof implicit === 'object' ? implicit : {};
+  const hasDirectRoots =
+    Boolean(typeof vaultDir === 'string' && vaultDir.trim()) ||
+    (Array.isArray(workspaceRoots) && workspaceRoots.length > 0);
+  const implicitEnabled =
+    typeof overrideImplicit.enabled === 'boolean'
+      ? overrideImplicit.enabled
+      : hasDirectRoots
+        ? true
+        : Boolean(cfgImplicit.enabled);
+  const implicitVaultEnabled =
+    typeof overrideImplicit.vault === 'boolean'
+      ? overrideImplicit.vault
+      : cfgImplicit.vault !== false;
+  const maxMatchedNotes =
+    typeof overrideImplicit.maxMatchedNotes === 'number' &&
+    Number.isInteger(overrideImplicit.maxMatchedNotes) &&
+    overrideImplicit.maxMatchedNotes >= 0
+      ? overrideImplicit.maxMatchedNotes
+      : typeof cfgImplicit.maxMatchedNotes === 'number'
+        ? cfgImplicit.maxMatchedNotes
+        : 5;
+
+  const cfgConfluence = cfgImplicit.confluence || {};
+  const overrideConfluence =
+    overrideImplicit.confluence && typeof overrideImplicit.confluence === 'object'
+      ? overrideImplicit.confluence
+      : {};
+  const confluenceConfig = {
+    enabled:
+      typeof overrideConfluence.enabled === 'boolean'
+        ? overrideConfluence.enabled
+        : Boolean(cfgConfluence.enabled),
+    urlEnv: overrideConfluence.urlEnv || cfgConfluence.urlEnv || 'CONFLUENCE_URL',
+    usernameEnv:
+      overrideConfluence.usernameEnv || cfgConfluence.usernameEnv || 'CONFLUENCE_USERNAME',
+    tokenEnv: overrideConfluence.tokenEnv || cfgConfluence.tokenEnv || 'CONFLUENCE_API_TOKEN',
+    timeoutMs:
+      typeof overrideConfluence.timeoutMs === 'number' && overrideConfluence.timeoutMs > 0
+        ? overrideConfluence.timeoutMs
+        : typeof cfgConfluence.timeoutMs === 'number' && cfgConfluence.timeoutMs > 0
+          ? cfgConfluence.timeoutMs
+          : 4000,
+    ...(typeof overrideConfluence.cql === 'string'
+      ? { cql: overrideConfluence.cql }
+      : typeof cfgConfluence.cql === 'string'
+        ? { cql: cfgConfluence.cql }
+        : {}),
+  };
+
+  const effectiveVaultDir = implicitEnabled && implicitVaultEnabled
+    ? (typeof vaultDir === 'string' && vaultDir.trim()
+        ? path.resolve(vaultDir.trim())
+        : activeConfig.vaultDir || '')
+    : '';
+  const effectiveWorkspaceRoots = implicitEnabled
+    ? Array.isArray(workspaceRoots)
+      ? workspaceRoots
+      : Array.isArray(overrideImplicit.workspaceRoots)
+        ? overrideImplicit.workspaceRoots
+        : Array.isArray(cfgImplicit.workspaceRoots)
+          ? cfgImplicit.workspaceRoots
+          : []
+    : [];
+
+  let effectiveConfluenceTerms = [];
+  let matchedConfluencePages = [];
+  if (Array.isArray(confluenceTerms)) {
+    effectiveConfluenceTerms = confluenceTerms;
+  } else if (confluenceConfig.enabled && (calendar || transcript)) {
+    const confRes = await fetchConfluenceImplicitTerms({
+      calendar,
+      transcript,
+      confluenceConfig,
+      env,
+      fetchImpl,
+    });
+    effectiveConfluenceTerms = confRes.terms;
+    matchedConfluencePages = confRes.matchedPages;
+  }
+
   const confusionPairsInfo = await loadConfusionPairs({
     config: activeConfig,
     configPath: activeConfigPath,
@@ -434,14 +541,27 @@ export async function buildOrLoadGlossaryIndex({
     homeDir,
   });
 
-  const { baseSourceHash, sourceHash, resolvedSources, preloadedCommandResults } =
-    await fingerprintGlossaryInputs({
-      sources: effectiveSources,
-      calendar,
-      confusionPairsInfo,
-      homeDir,
-      env,
-    });
+  const {
+    baseSourceHash,
+    sourceHash,
+    resolvedSources,
+    preloadedCommandResults,
+    workspaceScan,
+  } = await fingerprintGlossaryInputs({
+    sources: effectiveSources,
+    calendar,
+    transcript,
+    confusionPairsInfo,
+    vaultDir: effectiveVaultDir,
+    excludeNotePaths,
+    workspaceRoots: effectiveWorkspaceRoots,
+    relatedCalendarTerms,
+    attachedDocs,
+    confluenceTerms: effectiveConfluenceTerms,
+    homeDir,
+    env,
+    fetchImpl,
+  });
 
   const cachePath = path.join(effectiveCacheDir, `glossary-index-${baseSourceHash}.json`);
 
@@ -479,12 +599,33 @@ export async function buildOrLoadGlossaryIndex({
     }
   }
 
+  let vaultContext = { broadTerms: [], sessionTerms: [], matchedNotes: [], totalNotes: 0 };
+  if (effectiveVaultDir) {
+    vaultContext = await extractVaultImplicitContext({
+      vaultDir: effectiveVaultDir,
+      excludePaths: excludeNotePaths,
+      calendar,
+      transcript,
+      maxMatchedNotes,
+    });
+  }
+
   if (!baseCacheHit) {
+    const workspaceTerms =
+      effectiveWorkspaceRoots.length > 0
+        ? await extractWorkspaceTerms(effectiveWorkspaceRoots, {
+            env,
+            repos: workspaceScan?.repos,
+          })
+        : [];
+
     baseTerms = await loadAllGlossaryTerms({
       resolvedSources,
       preloadedCommandResults,
       calendar: null,
       confusionPairs: confusionPairsInfo.pairs,
+      vaultTerms: vaultContext.broadTerms,
+      workspaceTerms,
     });
 
     const rawVariants = [];
@@ -531,14 +672,37 @@ export async function buildOrLoadGlossaryIndex({
     }
   }
 
+  const attachedDocTerms = [];
+  if (Array.isArray(attachedDocs)) {
+    for (const doc of attachedDocs) {
+      if (doc && typeof doc.text === 'string' && doc.text.trim()) {
+        attachedDocTerms.push(
+          ...extractDocumentTerms(doc.text, { title: doc.title || '' }),
+        );
+      }
+    }
+  }
+
+  const calRawTerms = calendar ? extractCalendarTerms(calendar) : [];
+  const overlayTerms = mergeGlossaryTerms([
+    Array.isArray(relatedCalendarTerms)
+      ? relatedCalendarTerms.map((t) => ({ ...t, sourceTier: 'session-implicit' }))
+      : [],
+    vaultContext.sessionTerms,
+    attachedDocTerms,
+    effectiveConfluenceTerms,
+    calRawTerms,
+  ]);
+
   let terms = baseTerms;
   let variants = baseVariants;
-  const calRawTerms = calendar ? extractCalendarTerms(calendar) : [];
 
-  if (calRawTerms.length > 0) {
+  if (overlayTerms.length > 0) {
     terms = baseTerms.map((t) => ({
       ...t,
       aliases: Array.isArray(t.aliases) ? [...t.aliases] : [],
+      sourceTier: t.sourceTier || 'explicit',
+      entityType: t.entityType || 'term',
     }));
     variants = [...baseVariants];
 
@@ -547,17 +711,19 @@ export async function buildOrLoadGlossaryIndex({
       termIndexByKey.set(terms[i].canonical.toLowerCase(), i);
     }
 
-    for (const calEntry of calRawTerms) {
-      if (!calEntry || !calEntry.canonical) continue;
-      const key = calEntry.canonical.toLowerCase();
+    for (const overlayEntry of overlayTerms) {
+      if (!overlayEntry || !overlayEntry.canonical) continue;
+      const key = overlayEntry.canonical.toLowerCase();
       const existingIdx = termIndexByKey.get(key);
       if (existingIdx === undefined) {
         const newIdx = terms.length;
         const newTerm = {
-          canonical: calEntry.canonical,
-          abbreviation: calEntry.abbreviation ?? null,
-          definition: calEntry.definition ?? null,
-          aliases: Array.isArray(calEntry.aliases) ? [...calEntry.aliases] : [],
+          canonical: overlayEntry.canonical,
+          abbreviation: overlayEntry.abbreviation ?? null,
+          definition: overlayEntry.definition ?? null,
+          aliases: Array.isArray(overlayEntry.aliases) ? [...overlayEntry.aliases] : [],
+          sourceTier: overlayEntry.sourceTier || 'explicit',
+          entityType: overlayEntry.entityType || 'term',
         };
         terms.push(newTerm);
         termIndexByKey.set(key, newIdx);
@@ -578,12 +744,23 @@ export async function buildOrLoadGlossaryIndex({
       } else {
         const existing = terms[existingIdx];
         let needsAbbrevVariants = false;
-        if (!existing.abbreviation && calEntry.abbreviation) {
-          existing.abbreviation = calEntry.abbreviation;
+        const inTier = overlayEntry.sourceTier || 'explicit';
+        const curTier = existing.sourceTier || 'explicit';
+        if ((SOURCE_TIER_RANK[inTier] || 0) > (SOURCE_TIER_RANK[curTier] || 0)) {
+          existing.sourceTier = inTier;
+          existing.canonical = overlayEntry.canonical;
+        }
+        const inEntity = overlayEntry.entityType || 'term';
+        const curEntity = existing.entityType || 'term';
+        if ((ENTITY_TYPE_RANK[inEntity] || 0) > (ENTITY_TYPE_RANK[curEntity] || 0)) {
+          existing.entityType = inEntity;
+        }
+        if (!existing.abbreviation && overlayEntry.abbreviation) {
+          existing.abbreviation = overlayEntry.abbreviation;
           needsAbbrevVariants = true;
         }
-        if (!existing.definition && calEntry.definition) {
-          existing.definition = calEntry.definition;
+        if (!existing.definition && overlayEntry.definition) {
+          existing.definition = overlayEntry.definition;
         }
         if (needsAbbrevVariants) {
           if (typeof onPhonemize === 'function') {
@@ -617,13 +794,15 @@ export async function buildOrLoadGlossaryIndex({
     baseSourceHash,
     sourceHash,
     cachePath,
-    cacheHit: calRawTerms.length === 0 ? baseCacheHit : false,
+    cacheHit: overlayTerms.length === 0 ? baseCacheHit : false,
     baseCacheHit,
     terms,
     idfMap,
     variants,
     confusionPairs: confusionPairsInfo.pairs,
     confusionPairsPath: confusionPairsInfo.path,
+    matchedNotes: vaultContext.matchedNotes,
+    matchedConfluencePages,
   };
 }
 
@@ -665,10 +844,34 @@ function exactSpecificityScore(m) {
   ) {
     score += 2;
   }
+  if (m.entityType === 'brand' || m.entityType === 'person') {
+    score += 1;
+  }
   if (m.canonical.replace(/[^A-Za-z0-9]/g, '').length >= 3) {
     score += 1;
   }
   return score;
+}
+
+function sortExactMatches(a, b) {
+  const specDiff = exactSpecificityScore(b) - exactSpecificityScore(a);
+  if (specDiff !== 0) return specDiff;
+  if (b.utteranceIds.size !== a.utteranceIds.size) {
+    return b.utteranceIds.size - a.utteranceIds.size;
+  }
+  if (b.score !== a.score) return b.score - a.score;
+  return a.canonical.localeCompare(b.canonical);
+}
+
+function sortFixMatches(a, b) {
+  if (b.score !== a.score) return b.score - a.score;
+  if (b.priority !== a.priority) return b.priority - a.priority;
+  const entDiff = (ENTITY_TYPE_RANK[b.entityType] || 0) - (ENTITY_TYPE_RANK[a.entityType] || 0);
+  if (entDiff !== 0) return entDiff;
+  if (b.utteranceIds.size !== a.utteranceIds.size) {
+    return b.utteranceIds.size - a.utteranceIds.size;
+  }
+  return a.canonical.localeCompare(b.canonical);
 }
 
 /**
@@ -726,6 +929,8 @@ export function matchTranscriptGlossary(
     utteranceId,
     score,
     matchSource,
+    sourceTier = 'explicit',
+    entityType = 'term',
   }) => {
     const key = canonical.toLowerCase();
     const existing = matchesByCanonical.get(key);
@@ -742,6 +947,8 @@ export function matchTranscriptGlossary(
         score: roundedScore,
         matchSource,
         priority: prio,
+        sourceTier,
+        entityType,
       });
       return;
     }
@@ -749,6 +956,12 @@ export function matchTranscriptGlossary(
     existing.utteranceIds.add(utteranceId);
     if (!existing.abbreviation && abbreviation) existing.abbreviation = abbreviation;
     if (!existing.definition && definition) existing.definition = definition;
+    if ((SOURCE_TIER_RANK[sourceTier] || 0) > (SOURCE_TIER_RANK[existing.sourceTier] || 0)) {
+      existing.sourceTier = sourceTier;
+    }
+    if ((ENTITY_TYPE_RANK[entityType] || 0) > (ENTITY_TYPE_RANK[existing.entityType] || 0)) {
+      existing.entityType = entityType;
+    }
 
     if (
       roundedScore > existing.score ||
@@ -765,6 +978,8 @@ export function matchTranscriptGlossary(
   const exactRules = [];
   for (const term of terms) {
     if (isTrivialNonTechTerm(term)) continue;
+    const isImplicitTerm =
+      term.sourceTier === 'session-implicit' || term.sourceTier === 'broad-implicit';
     const candidates = [term.canonical, term.abbreviation, ...(term.aliases || [])].filter(
       (s) => typeof s === 'string' && s.trim().length >= 2,
     );
@@ -776,6 +991,15 @@ export function matchTranscriptGlossary(
       if (isGenericCountryCode(trimmed)) {
         continue;
       }
+      if (isImplicitTerm && isAllEnglishImplicitPhrase(trimmed)) {
+        continue;
+      }
+      const isSingleAlphaWord = !/\s/.test(trimmed) && /^[A-Za-z]+$/.test(trimmed);
+      const isStdEnglish = isSingleAlphaWord && isStandardEnglishWord(trimmed.toLowerCase());
+      if (isImplicitTerm && isStdEnglish && trimmed === trimmed.toLowerCase()) {
+        continue;
+      }
+      const requiresNonLowercase = Boolean(isImplicitTerm && isStdEnglish);
       const compact = trimmed.replace(/[.-]+/g, '');
       const isShortAllCaps =
         compact.length <= 5 &&
@@ -808,6 +1032,7 @@ export function matchTranscriptGlossary(
         needle: cand,
         caseSensitive: (requiresUppercaseAcronym && isShortAllCaps) || isPluralShortAcronym,
         requiresUppercaseAcronym,
+        requiresNonLowercase,
       });
     }
   }
@@ -989,8 +1214,29 @@ export function matchTranscriptGlossary(
         matchSource = 'phonetic';
       }
 
+      const isImplicitTerm =
+        term.sourceTier === 'session-implicit' || term.sourceTier === 'broad-implicit';
+      if (isImplicitTerm && isAllEnglishImplicitPhrase(term.canonical)) {
+        continue;
+      }
+      if (
+        isImplicitTerm &&
+        slice.length === 1 &&
+        !isUpperSpan &&
+        slice[0].raw === slice[0].raw.toLowerCase() &&
+        isStandardEnglishWord(slice[0].norm)
+      ) {
+        continue;
+      }
+
       let effectiveThreshold = threshold;
       if (matchSource === 'phonetic') {
+        if (term.sourceTier === 'broad-implicit') {
+          if (cand.pSim < 0.95) {
+            continue;
+          }
+          effectiveThreshold = Math.max(effectiveThreshold, 0.95);
+        }
         if (slice.length === 1) {
           effectiveThreshold = Math.max(effectiveThreshold, DEFAULT_SINGLE_TOKEN_PHONETIC_SCORE);
           if (
@@ -1064,17 +1310,31 @@ export function matchTranscriptGlossary(
           utteranceId: utt.utteranceId,
           score: 1.0,
           matchSource: 'confusion-pair',
+          sourceTier: 'explicit',
+          entityType: termMeta?.entityType || 'term',
         });
       }
     }
 
     // 2. Exact term / abbreviation matches (score 1.0)
     for (const rule of exactRules) {
-      const hit = findBoundaryMatch(text, rule.needle, { caseSensitive: rule.caseSensitive });
+      const predicate =
+        rule.requiresUppercaseAcronym || rule.requiresNonLowercase
+          ? (candidateHit) => {
+              if (rule.requiresUppercaseAcronym && !isUppercaseAcronymSpan(candidateHit)) {
+                return false;
+              }
+              if (rule.requiresNonLowercase && candidateHit === candidateHit.toLowerCase()) {
+                return false;
+              }
+              return true;
+            }
+          : null;
+      const hit = findBoundaryMatch(text, rule.needle, {
+        caseSensitive: rule.caseSensitive,
+        predicate,
+      });
       if (hit) {
-        if (rule.requiresUppercaseAcronym && !isUppercaseAcronymSpan(hit)) {
-          continue;
-        }
         recordMatch({
           canonical: rule.term.canonical,
           abbreviation: rule.term.abbreviation,
@@ -1083,6 +1343,8 @@ export function matchTranscriptGlossary(
           utteranceId: utt.utteranceId,
           score: 1.0,
           matchSource: 'exact',
+          sourceTier: rule.term.sourceTier || 'explicit',
+          entityType: rule.term.entityType || 'term',
         });
       }
     }
@@ -1142,6 +1404,8 @@ export function matchTranscriptGlossary(
             utteranceId: utt.utteranceId,
             score: hit.score,
             matchSource: hit.matchSource,
+            sourceTier: hit.term.sourceTier || 'explicit',
+            entityType: hit.term.entityType || 'term',
           });
         }
       }
@@ -1149,43 +1413,42 @@ export function matchTranscriptGlossary(
   }
 
   const allMatches = Array.from(matchesByCanonical.values());
-  const exactMatches = allMatches
-    .filter((m) => m.matchSource === 'exact')
-    .toSorted((a, b) => {
-      const specDiff = exactSpecificityScore(b) - exactSpecificityScore(a);
-      if (specDiff !== 0) return specDiff;
-      if (b.utteranceIds.size !== a.utteranceIds.size) {
-        return b.utteranceIds.size - a.utteranceIds.size;
-      }
-      if (b.score !== a.score) return b.score - a.score;
-      return a.canonical.localeCompare(b.canonical);
-    });
-
-  const fixMatches = allMatches
-    .filter((m) => m.matchSource !== 'exact')
-    .toSorted((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (b.priority !== a.priority) return b.priority - a.priority;
-      if (b.utteranceIds.size !== a.utteranceIds.size) {
-        return b.utteranceIds.size - a.utteranceIds.size;
-      }
-      return a.canonical.localeCompare(b.canonical);
-    });
-
   const exactReserveTarget = Math.min(
     DEFAULT_EXACT_RESERVED_SLOTS,
     Math.floor((cap * DEFAULT_EXACT_RESERVED_SLOTS) / DEFAULT_MAX_MATCHES),
   );
-  const reservedExact = exactMatches.slice(0, exactReserveTarget);
-  const remainingForFixes = Math.max(0, cap - reservedExact.length);
-  const chosenFixes = fixMatches.slice(0, remainingForFixes);
-  const leftoverSlots = Math.max(0, cap - reservedExact.length - chosenFixes.length);
-  const extraExact =
-    leftoverSlots > 0
-      ? exactMatches.slice(reservedExact.length, reservedExact.length + leftoverSlots)
-      : [];
 
-  const sorted = [...chosenFixes, ...reservedExact, ...extraExact]
+  // Fill budget tier-by-tier so explicit terms are never crowded out by implicit tiers
+  const selected = [];
+  for (const tier of ['explicit', 'session-implicit', 'broad-implicit']) {
+    const remainingBudget = Math.max(0, cap - selected.length);
+    if (remainingBudget === 0) break;
+
+    const tierMatches = allMatches.filter((m) => (m.sourceTier || 'explicit') === tier);
+    if (tierMatches.length === 0) continue;
+
+    const tierExact = tierMatches.filter((m) => m.matchSource === 'exact').toSorted(sortExactMatches);
+    const tierFixes = tierMatches.filter((m) => m.matchSource !== 'exact').toSorted(sortFixMatches);
+
+    if (tier === 'explicit') {
+      const reservedExact = tierExact.slice(0, Math.min(remainingBudget, exactReserveTarget));
+      const remainingForFixes = Math.max(0, remainingBudget - reservedExact.length);
+      const chosenFixes = tierFixes.slice(0, remainingForFixes);
+      const leftover = Math.max(0, remainingBudget - reservedExact.length - chosenFixes.length);
+      const extraExact =
+        leftover > 0
+          ? tierExact.slice(reservedExact.length, reservedExact.length + leftover)
+          : [];
+      selected.push(...chosenFixes, ...reservedExact, ...extraExact);
+    } else {
+      const chosenFixes = tierFixes.slice(0, remainingBudget);
+      const leftover = Math.max(0, remainingBudget - chosenFixes.length);
+      const chosenExact = leftover > 0 ? tierExact.slice(0, leftover) : [];
+      selected.push(...chosenFixes, ...chosenExact);
+    }
+  }
+
+  const sorted = selected
     .slice(0, cap)
     .map((m) => ({
       canonical: m.canonical,

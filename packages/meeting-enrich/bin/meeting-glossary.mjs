@@ -187,6 +187,7 @@ async function runMatch(argv) {
     configPath,
     sources,
     calendar,
+    transcript,
   });
 
   const result = matchTranscriptGlossary(transcript, index, {

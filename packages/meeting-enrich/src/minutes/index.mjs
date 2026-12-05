@@ -20,6 +20,7 @@ export {
   chunkNormalizedTurns,
   filterGlossaryForChunk,
   formatTurnForPrompt,
+  inert,
   resolveAppleChunkChars,
   resolveAppleContextSize,
   resolveChunkBudget,

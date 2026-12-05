@@ -514,3 +514,85 @@ test('buildIsolatedEnrichConfig isolates vault/sink paths and score CLI writes s
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('scoreMeetingOutput and scorecard.{json,md} compute +/-2 decisionUtteranceOverlap and actionUtteranceOverlap for AMI groundTruth', async () => {
+  const realTmp = fs.realpathSync(os.tmpdir());
+  const tmpDir = await fsp.mkdtemp(path.join(realTmp, 'eval-ami-overlap-'));
+  try {
+    const groundTruth = {
+      dataset: 'ami',
+      meetingId: 'ES2004a',
+      mode: 'asr',
+      decisions: [
+        { id: 'd1', text: 'Use kinetic battery and rubber buttons.' },
+        { id: 'd2', text: 'Target selling price is 25 euros.' },
+      ],
+      actionItems: [
+        { id: 'a1', text: 'Industrial designer will work on internal components.', owner: null, deadline: null },
+        { id: 'a2', text: 'Marketing will survey user preferences.', owner: null, deadline: null },
+      ],
+      hardNegatives: [],
+      importantUtteranceIds: ['u010', 'u025', 'u050', 'u080'],
+      decisionUtteranceIds: ['u010', 'u050'],
+      actionUtteranceIds: ['u025', 'u080'],
+    };
+
+    // Predict u012 (+/-2 of u010 -> hit), u040 (not within +/-2 of u050 -> miss) => 0.5 decisionUtteranceOverlap
+    // Predict u024 (+/-2 of u025 -> hit), u079 (+/-2 of u080 -> hit) => 1.0 actionUtteranceOverlap
+    const summaryMarkdown = [
+      '### Summary',
+      '%% mt:begin summary %%',
+      'Team selected kinetic battery and delegated follow-ups [10:00 ^u010].',
+      '%% mt:end summary %%',
+      '',
+      '### Decisions',
+      '%% mt:begin decisions %%',
+      '- Use kinetic battery and rubber buttons [10:01 ^u012].',
+      '- Discussed packaging options [10:04 ^u040].',
+      '%% mt:end decisions %%',
+      '',
+      '### Action Items',
+      '%% mt:begin action-items %%',
+      '- [ ] **Industrial Designer**: Work on internal components [10:02 ^u024]',
+      '- [ ] **Marketing**: Survey user preferences [10:08 ^u079]',
+      '%% mt:end action-items %%',
+    ].join('\n');
+
+    const score = scoreMeetingOutput({
+      groundTruth,
+      summaryMarkdown,
+      summarizeResult: { meta: { validCitations: ['u010', 'u012', 'u024', 'u040', 'u079'], droppedCitations: [] } },
+      transcript: { utterances: Array.from({ length: 90 }, () => ({})) },
+    });
+
+    assert.equal(score.grounding.decisionUtteranceCount, 2);
+    assert.equal(score.grounding.coveredDecisionUtteranceCount, 1);
+    assert.equal(score.grounding.decisionUtteranceOverlap, 0.5);
+    assert.equal(score.grounding.actionUtteranceCount, 2);
+    assert.equal(score.grounding.coveredActionUtteranceCount, 2);
+    assert.equal(score.grounding.actionUtteranceOverlap, 1);
+
+    // Ensure %% mt:begin/end %% markers were NOT counted as decision items
+    const parsed = parseSummarySections(summaryMarkdown);
+    assert.equal(parsed.decisions.length, 2);
+    assert.equal(parsed.actionItems.length, 2);
+
+    const mDir = path.join(tmpDir, 'meetings', 'ami', 'ES2004a');
+    await fsp.mkdir(mDir, { recursive: true });
+    await fsp.writeFile(path.join(mDir, 'groundTruth.json'), JSON.stringify(groundTruth), 'utf8');
+    await fsp.writeFile(path.join(mDir, 'summary.md'), summaryMarkdown, 'utf8');
+    const scorecard = await scoreEvaluationRun(tmpDir);
+    assert.equal(scorecard.overall.grounding.decisionUtteranceOverlap, 0.5);
+    assert.equal(scorecard.overall.grounding.actionUtteranceOverlap, 1);
+    assert.equal(scorecard.byDataset.ami.grounding.decisionUtteranceOverlap, 0.5);
+    assert.equal(scorecard.byDataset.ami.grounding.actionUtteranceOverlap, 1);
+
+    const md = await fsp.readFile(path.join(tmpDir, 'scorecard.md'), 'utf8');
+    assert.match(md, /Dec Utt Overlap \(\+\/-2\)/);
+    assert.match(md, /Act Utt Overlap \(\+\/-2\)/);
+    assert.match(md, /50\.0%/);
+    assert.match(md, /100\.0%/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

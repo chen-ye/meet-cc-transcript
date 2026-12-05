@@ -8,6 +8,17 @@ export const DEFAULT_ALLOWED_COMMANDS = Object.freeze([
   'gws calendar events list',
   'gws calendar events get',
   'gws calendar calendarList list',
+  'gws docs documents get',
+  'gws drive files get',
+  'gws drive files export',
+  'gws drive files list',
+  'acli confluence page view',
+  'acli confluence blog view',
+  'acli confluence blog list',
+  'acli confluence space view',
+  'acli confluence space list',
+  'acli jira workitem view',
+  'acli jira workitem search',
   'rg',
 ]);
 
@@ -269,6 +280,31 @@ function hasDisallowedRgFlag(tokens) {
   return false;
 }
 
+export function hasDisallowedGwsFlag(tokens) {
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (
+      tok === '-o' ||
+      tok === '--output' ||
+      tok.startsWith('--output=') ||
+      tok.startsWith('-o=')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasDisallowedAcliFlag(tokens) {
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '-w' || tok === '--web' || tok.startsWith('--web=')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isWithinRootSync(targetPath, rootPath) {
   const rel = path.relative(rootPath, targetPath);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
@@ -490,6 +526,14 @@ export function evaluateToolPermission(
 
     if ((matchedPrefix === 'rg' || tokens[0] === 'rg') && hasDisallowedRgFlag(tokens)) {
       return { allowed: false, reason: 'Blocked preprocessor flag on rg command' };
+    }
+
+    if ((matchedPrefix.startsWith('gws ') || tokens[0] === 'gws') && hasDisallowedGwsFlag(tokens)) {
+      return { allowed: false, reason: 'Blocked output file flag (-o/--output) on gws command' };
+    }
+
+    if ((matchedPrefix.startsWith('acli ') || tokens[0] === 'acli') && hasDisallowedAcliFlag(tokens)) {
+      return { allowed: false, reason: 'Blocked web browser flag (-w/--web) on acli command' };
     }
 
     const pathCheck = validateToolCallPaths(toolCall, allowedReadRoots);

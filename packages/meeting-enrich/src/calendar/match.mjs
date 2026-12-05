@@ -202,10 +202,63 @@ function extractAttendees(rawAttendees) {
   return out;
 }
 
-function extractDescription(rawDescription) {
-  if (typeof rawDescription !== 'string') return null;
-  const trimmed = rawDescription.trim();
+function extractOptionalString(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+function extractDescription(rawDescription) {
+  return extractOptionalString(rawDescription);
+}
+
+export function extractDriveFileIdFromUrl(fileUrl) {
+  if (typeof fileUrl !== 'string' || !fileUrl.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(fileUrl.trim());
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'docs.google.com' && host !== 'drive.google.com') {
+    return null;
+  }
+  const pathMatch =
+    /^\/(?:(?:document|spreadsheets|presentation|forms|file)\/(?:u\/\d+\/)?d\/|drive\/(?:u\/\d+\/)?folders\/)([A-Za-z0-9_-]{3,})/.exec(
+      parsed.pathname,
+    );
+  if (pathMatch) {
+    return pathMatch[1];
+  }
+  const idParam = parsed.searchParams.get('id');
+  if (idParam && /^[A-Za-z0-9_-]{3,}$/.test(idParam.trim())) {
+    return idParam.trim();
+  }
+  return null;
+}
+
+export function extractAttachments(rawAttachments) {
+  if (!Array.isArray(rawAttachments)) return [];
+  const out = [];
+  for (const att of rawAttachments) {
+    if (!att || typeof att !== 'object') continue;
+    const title = extractOptionalString(att.title);
+    const fileUrl = extractOptionalString(att.fileUrl);
+    const explicitFileId = extractOptionalString(att.fileId);
+    const fileId = explicitFileId ?? extractDriveFileIdFromUrl(fileUrl);
+    const mimeType = extractOptionalString(att.mimeType);
+    if (title === null && fileUrl === null && fileId === null && mimeType === null) {
+      continue;
+    }
+    out.push({
+      title,
+      fileUrl,
+      fileId,
+      mimeType,
+    });
+  }
+  return out;
 }
 
 function extractUrlsFromText(text) {
@@ -275,6 +328,9 @@ function buildMatchedResult(candidate, matchType) {
     organizer: extractPerson(ev.organizer),
     attendees: extractAttendees(ev.attendees),
     description: extractDescription(ev.description),
+    htmlLink: extractOptionalString(ev.htmlLink),
+    location: extractOptionalString(ev.location),
+    attachments: extractAttachments(ev.attachments),
     links: extractLinksFromEvent(ev),
   };
 }
@@ -293,6 +349,9 @@ function buildUnmatchedResult(reason) {
     organizer: null,
     attendees: [],
     description: null,
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: [],
   };
 }
@@ -383,6 +442,9 @@ export function toCalendarV1Payload(matchResult) {
       organizer: null,
       attendees: [],
       description: null,
+      htmlLink: null,
+      location: null,
+      attachments: [],
       links: [],
     };
   }
@@ -406,6 +468,9 @@ export function toCalendarV1Payload(matchResult) {
     organizer: matchResult.organizer ?? null,
     attendees: Array.isArray(matchResult.attendees) ? matchResult.attendees : [],
     description: typeof matchResult.description === 'string' ? matchResult.description : null,
+    htmlLink: extractOptionalString(matchResult.htmlLink),
+    location: extractOptionalString(matchResult.location),
+    attachments: extractAttachments(matchResult.attachments),
     links: Array.isArray(matchResult.links) ? matchResult.links : [],
   };
 }

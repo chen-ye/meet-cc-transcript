@@ -121,6 +121,7 @@ function makeDualModeLanguageModel({
                         owner: null,
                         dueText: null,
                         explicitCommitment: null,
+                        evidenceQuote: 'adopt the new ACME telemetry schema',
                         utteranceIds: ['u001', 'u002'],
                       },
                       {
@@ -132,6 +133,7 @@ function makeDualModeLanguageModel({
                         owner: 'Sam Lee',
                         dueText: 'Friday',
                         explicitCommitment: true,
+                        evidenceQuote: 'I will verify the fast wreck requirements traceability matrix',
                         utteranceIds: ['u003'],
                       },
                     ],
@@ -1498,6 +1500,7 @@ test('apple:system Stage 2 prompt scales budget to 17000 at contextSize=8192 and
             owner: null,
             dueText: null,
             explicitCommitment: null,
+            evidenceQuote: null,
             utteranceIds: ['u001'],
           });
         }
@@ -1511,6 +1514,7 @@ test('apple:system Stage 2 prompt scales budget to 17000 at contextSize=8192 and
             owner: 'Sam Lee',
             dueText: 'Friday',
             explicitCommitment: false,
+            evidenceQuote: null,
             utteranceIds: ['u003'],
           });
         }
@@ -1935,7 +1939,7 @@ test('postprocessSummaryMarkdown prevents short-word acronym collisions, normali
       {
         canonical: 'ACME',
         abbreviation: 'ACME',
-        definition: 'Telemetry platform',
+        definition: 'ACME system',
         matchedSpan: 'ACME',
         utteranceIds: ['u001'],
         score: 1,
@@ -3374,4 +3378,293 @@ test('Iteration 6B: postprocessSummaryMarkdown repairs mismatched [[^u087] / [^u
   });
   assert.match(userPrompt, /NEVER invent parenthetical acronym expansions not defined in the transcript or `glossary\.v1`/i);
   assert.match(userPrompt, /software\/API "servers" vs hardware panels, or readiness reviews vs radar/i);
+});
+
+test('Wave 7B: postprocessSummaryMarkdown enforces max 4 citations per bullet and Stage 2 prompts prevent unclearSpans garble leaks', async () => {
+  const { buildSummarizeSystemPrompt } = await import('../src/summarize/index.mjs');
+  const sysPrompt = buildSummarizeSystemPrompt({ preset: 'auto' });
+  assert.match(sysPrompt, /Never copy raw nonsensical ASR garbles flagged as unclear verbatim/i);
+
+  const sessionId = 'cite-cap_1794330240000';
+  const utterances = Array.from({ length: 16 }, (_, i) => ({
+    speaker: i % 2 === 0 ? 'Alex Rivera' : 'Sam Lee',
+    timestamp: `10:${String(i).padStart(2, '0')}:00`,
+    text: `Utterance ${i + 1} discussing remote design details.`,
+  }));
+  const transcript = normalizeTranscriptInput({
+    sessionId,
+    meetingCode: 'cite-cap',
+    title: 'Citation Cap Sync',
+    utterances,
+  });
+  const relTarget = `Meetings/_artifacts/${sessionId}-transcript`;
+
+  const spamMarkdown = [
+    '### Summary',
+    'Overview of long discussion [^u001, ^u002, ^u003, ^u004, ^u005, ^u006, ^u007, ^u008, ^u009, ^u010].',
+    '',
+    '### Decisions',
+    '- Adopted final remote layout [^u001, ^u002, ^u003, ^u004, ^u005, ^u006, ^u007, ^u008, ^u009, ^u010, ^u011, ^u012].',
+    '- [ ] **Alex Rivera**: Draft spec [^u001, ^u002] and verify prototype [^u005, ^u006, ^u007, ^u008, ^u009].',
+  ].join('\n');
+
+  const post = postprocessSummaryMarkdown(spamMarkdown, {
+    transcript,
+    relTranscriptTarget: relTarget,
+    sessionId,
+  });
+
+  const lines = post.markdown.split('\n');
+  const sumLine = lines.find((l) => l.startsWith('Overview of long discussion'));
+  const decLine = lines.find((l) => l.startsWith('- Adopted final remote layout'));
+  const actLine = lines.find((l) => l.startsWith('- [ ] **Alex Rivera**'));
+
+  assert.equal((sumLine.match(/#\^u\d+\|/g) || []).length, 4);
+  assert.equal((decLine.match(/#\^u\d+\|/g) || []).length, 4);
+  assert.equal((actLine.match(/#\^u\d+\|/g) || []).length, 4);
+
+  // Preserves first and last citations in span
+  assert.ok(decLine.includes('#^u001|'));
+  assert.ok(decLine.includes('#^u012|'));
+  assert.equal(post.validCitations.length <= 8, true);
+  assert.ok(post.validCitations.includes('u001'));
+  assert.ok(post.validCitations.includes('u012'));
+});
+
+test('Wave 7B: per-section SHA-256 splicing updates unedited sections while preserving user-edited sections, and triggers USER_EDITED_SUMMARY only when an edited section is targeted', async () => {
+  const {
+    applySummaryWithRevisionGuard,
+    parseMarkedSummarySections,
+    wrapSummarySectionsWithMarkers,
+  } = await import('../src/summarize/index.mjs');
+
+  await withTempDir(async (tmpDir) => {
+    const artifactsDir = path.join(tmpDir, 'Meetings', '_artifacts');
+    await fsp.mkdir(artifactsDir, { recursive: true });
+    const sessionId = 'splice-call_1794330240000';
+    const summaryPath = path.join(artifactsDir, `${sessionId}-summary.md`);
+    const enrichStatePath = path.join(artifactsDir, '.enrich', `${sessionId}.json`);
+
+    // 1. Initial write wraps sections with %% mt:begin/end %% markers (hidden in Obsidian Reading View)
+    const v1 = [
+      '### Summary',
+      'Team aligned on Q4 schema rollout.',
+      '',
+      '### Decisions',
+      '- Adopt ACME v2 schema.',
+      '',
+      '### Action Items',
+      '- [ ] **Sam Lee**: Write migration runbook.',
+      '- [ ] **Alex Rivera**: Review schema PR.',
+      '',
+      '---',
+      '',
+      `See [[Meetings/_artifacts/${sessionId}-minutes|Detailed Minutes]].`,
+      '',
+    ].join('\n');
+
+    const res1 = await applySummaryWithRevisionGuard({
+      sessionId,
+      summaryPath,
+      markdown: v1,
+      artifactsDir,
+      enrichStatePath,
+    });
+    assert.equal(res1.written, true);
+    assert.equal(res1.spliced, false);
+    assert.ok(res1.markdown.startsWith('### Summary'));
+    assert.match(res1.markdown, /%% mt:begin summary %%/);
+    assert.match(res1.markdown, /%% mt:end action-items %%/);
+    assert.ok(res1.markdown.endsWith('Detailed Minutes]].\n'));
+
+    const parsed1 = parseMarkedSummarySections(res1.markdown);
+    assert.equal(parsed1.ok, true);
+    assert.deepEqual(
+      parsed1.sectionOrder.map((s) => s.id),
+      ['summary', 'decisions', 'action-items'],
+    );
+    const state1 = JSON.parse(await fsp.readFile(enrichStatePath, 'utf8'));
+    assert.equal(typeof state1.lastGeneratedSectionSha256s.summary, 'string');
+    assert.equal(typeof state1.lastGeneratedSectionSha256s['action-items'], 'string');
+
+    // Verify wrapSummarySectionsWithMarkers is idempotent
+    assert.equal(wrapSummarySectionsWithMarkers(res1.markdown), res1.markdown);
+
+    // 2. User edits ONLY Action Items (ticks checkbox) -> rerun updates Summary & adds Related Context without USER_EDITED_SUMMARY
+    const onDisk1 = await fsp.readFile(summaryPath, 'utf8');
+    const userTicked = onDisk1.replace(
+      '- [ ] **Sam Lee**: Write migration runbook.',
+      '- [x] **Sam Lee**: Write migration runbook.',
+    );
+    await fsp.writeFile(summaryPath, userTicked, 'utf8');
+
+    const v2 = [
+      '### Summary',
+      'Team aligned on Q4 schema rollout and linked RFC-007.',
+      '',
+      '### Decisions',
+      '- Adopt ACME v2 schema.',
+      '',
+      '### Action Items',
+      '- [ ] **Sam Lee**: Write migration runbook.',
+      '- [ ] **Alex Rivera**: Review schema PR.',
+      '',
+      '### Related Context',
+      '- [[Meetings/2026-11-01 RFC-007|RFC-007]]: Prior schema specification.',
+      '',
+      '---',
+      '',
+      `See [[Meetings/_artifacts/${sessionId}-minutes|Detailed Minutes]].`,
+      '',
+    ].join('\n');
+
+    const res2 = await applySummaryWithRevisionGuard({
+      sessionId,
+      summaryPath,
+      markdown: v2,
+      artifactsDir,
+      enrichStatePath,
+    });
+    assert.equal(res2.written, true);
+    assert.equal(res2.spliced, true);
+    assert.equal(res2.needsConfirmation, false);
+    assert.equal(res2.errorCode, null);
+    assert.deepEqual(res2.preservedEditedSections, ['action-items']);
+    assert.ok(res2.updatedSections.includes('summary'));
+    assert.ok(res2.updatedSections.includes('related-context'));
+
+    const onDisk2 = await fsp.readFile(summaryPath, 'utf8');
+    assert.match(onDisk2, /Team aligned on Q4 schema rollout and linked RFC-007\./);
+    assert.match(onDisk2, /- \[x\] \*\*Sam Lee\*\*: Write migration runbook\./);
+    assert.match(onDisk2, /### Related Context/);
+    assert.match(onDisk2, /RFC-007/);
+    // Footer stays at the very bottom after Related Context
+    assert.ok(onDisk2.indexOf('### Related Context') < onDisk2.indexOf('Detailed Minutes'));
+
+    // 3. Subsequent rerun where Action Items STILL did not change preserves [x] again!
+    const v3 = [
+      '### Summary',
+      'Team aligned on Q4 schema rollout (v3 update).',
+      '',
+      '### Decisions',
+      '- Adopt ACME v2 schema.',
+      '',
+      '### Action Items',
+      '- [ ] **Sam Lee**: Write migration runbook.',
+      '- [ ] **Alex Rivera**: Review schema PR.',
+      '',
+      '### Related Context',
+      '- [[Meetings/2026-11-01 RFC-007|RFC-007]]: Prior schema specification.',
+      '',
+      '---',
+      '',
+      `See [[Meetings/_artifacts/${sessionId}-minutes|Detailed Minutes]].`,
+      '',
+    ].join('\n');
+
+    const res3 = await applySummaryWithRevisionGuard({
+      sessionId,
+      summaryPath,
+      markdown: v3,
+      artifactsDir,
+      enrichStatePath,
+    });
+    assert.equal(res3.written, true);
+    assert.equal(res3.spliced, true);
+    const onDisk3 = await fsp.readFile(summaryPath, 'utf8');
+    assert.match(onDisk3, /\(v3 update\)/);
+    assert.match(onDisk3, /- \[x\] \*\*Sam Lee\*\*: Write migration runbook\./);
+
+    // 4. Rerun where Action Items ITSELF changes -> edited section is targeted -> triggers USER_EDITED_SUMMARY!
+    const v4 = v3.replace(
+      '- [ ] **Alex Rivera**: Review schema PR.',
+      '- [ ] **Alex Rivera**: Review schema PR and deploy hotfix.',
+    );
+    const res4 = await applySummaryWithRevisionGuard({
+      sessionId,
+      summaryPath,
+      markdown: v4,
+      artifactsDir,
+      enrichStatePath,
+    });
+    assert.equal(res4.written, false);
+    assert.equal(res4.spliced, false);
+    assert.equal(res4.needsConfirmation, true);
+    assert.equal(res4.errorCode, 'USER_EDITED_SUMMARY');
+    assert.equal(await fsp.readFile(summaryPath, 'utf8'), onDisk3);
+
+    // 5. --allow-overwrite-edited archives current file and resets section hashes
+    const res5 = await applySummaryWithRevisionGuard({
+      sessionId,
+      summaryPath,
+      markdown: v4,
+      artifactsDir,
+      enrichStatePath,
+      allowOverwriteEdited: true,
+    });
+    assert.equal(res5.written, true);
+    assert.ok(res5.archivedRevisionPath);
+    assert.equal(await fsp.readFile(res5.archivedRevisionPath, 'utf8'), onDisk3);
+    const state5 = JSON.parse(await fsp.readFile(enrichStatePath, 'utf8'));
+    assert.equal(state5.lastGeneratedSummarySha256, sha256Hex(res5.markdown));
+  });
+});
+
+test('Wave 8: Stage 2 system prompt forbids promoting statement/proposal items into ### Decisions', async () => {
+  const { buildSummarizeSystemPrompt } = await import('../src/summarize/index.mjs');
+
+  const minutesWithDecisionAndStatement = {
+    schemaVersion: 'minutes.v1',
+    sessionId: 'dec-gate_1794330240000',
+    title: 'Release Planning',
+    transcriptUtterancesSha256: 'f'.repeat(64),
+    model: 'local:default',
+    chatterMode: 'aside',
+    singleSpeakerWarning: false,
+    verifiedSpeakers: ['Alex Rivera', 'Sam Lee'],
+    sections: [
+      {
+        heading: 'Schedule',
+        items: [
+          {
+            id: 'm1',
+            speaker: 'Sam Lee',
+            modality: 'statement',
+            text: 'Launching on Monday is off the table due to QA backlog.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            utteranceIds: ['u001'],
+          },
+          {
+            id: 'm2',
+            speaker: 'Alex Rivera',
+            modality: 'decision',
+            text: 'Hold Thursday release readiness check before picking launch date.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: null,
+            explicitCommitment: true,
+            utteranceIds: ['u002'],
+          },
+        ],
+      },
+    ],
+    unclearSpans: [],
+  };
+
+  const sysPrompt = buildSummarizeSystemPrompt({
+    preset: 'auto',
+    minutes: minutesWithDecisionAndStatement,
+  });
+
+  assert.match(
+    sysPrompt,
+    /`### Decisions` — optional; include ONLY items marked `decision` in the structured minutes \(never promote `statement` or `proposal` items into `### Decisions`\)\./,
+  );
+  assert.match(
+    sysPrompt,
+    /`### Decisions` rule: Include ONLY items marked `decision` in `## Structured Minutes`\. NEVER promote a `statement`, `proposal`, or `open_question`/,
+  );
 });

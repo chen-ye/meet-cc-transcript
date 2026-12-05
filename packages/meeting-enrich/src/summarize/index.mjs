@@ -400,7 +400,7 @@ export async function generateMeetingSummary({
     skipped: false,
     reason: null,
     sessionId,
-    markdown: postprocessed.markdown,
+    markdown: guard?.markdown ?? postprocessed.markdown,
     written: guard ? guard.written : false,
     needsConfirmation: guard ? guard.needsConfirmation : false,
     status: guard ? guard.status : 'generated',

@@ -1,15 +1,39 @@
 import { Output, generateText } from 'ai';
+import { z } from 'zod';
 import { DEFAULT_LOCAL_MODEL, normalizeEnrichConfig } from '../config.mjs';
 import { formatSafeGlossaryHintLines } from '../glossary/hints.mjs';
 import { normalizeTranscriptInput } from '../input.mjs';
 import { createMeetingProviderRegistry, resolveRegistryModel } from '../providers/registry.mjs';
 import { formatEnrichError, wrapEnrichError } from '../providers/errors.mjs';
-import { MinutesChatterModeSchema, MinutesChunkOutputSchema } from '../schemas/minutes.mjs';
+import {
+  MinutesChatterModeSchema,
+  MinutesItemSchema,
+  MinutesUnclearSpanSchema,
+} from '../schemas/minutes.mjs';
 import { normalizeSummarizePreset, resolveAppleMaxPromptChars } from '../summarize/prompts.mjs';
-import { chunkNormalizedTurns, filterGlossaryForChunk, formatTurnForPrompt } from './chunker.mjs';
+import {
+  chunkNormalizedTurns,
+  filterGlossaryForChunk,
+  formatTurnForPrompt,
+  inert,
+} from './chunker.mjs';
 import { countWords, normalizeTurns } from './normalize.mjs';
 import { renderMinutesMarkdown } from './render.mjs';
 import { buildParticipantCatalog, verifyMinutes } from './verify.mjs';
+
+export const MinutesExtractionItemSchema = MinutesItemSchema.extend({
+  evidenceQuote: z.string().nullable(),
+});
+
+export const MinutesExtractionSectionSchema = z.object({
+  heading: z.string(),
+  items: z.array(MinutesExtractionItemSchema),
+});
+
+export const MinutesExtractionChunkOutputSchema = z.object({
+  sections: z.array(MinutesExtractionSectionSchema),
+  unclearSpans: z.array(MinutesUnclearSpanSchema),
+});
 
 export { formatEnrichError };
 
@@ -196,16 +220,16 @@ export function buildMinutesSystemPrompt({
     'Rules:',
     '1. Extract items ONLY from the PRIMARY TRANSCRIPT TURNS section. Use PRIOR CONTEXT only to understand pronouns or interrupted sentences; do not re-extract items from Prior Context.',
     '2. Preserve epistemic modality accurately for every item:',
-    '   - "decision": an explicit agreement or choice made by participants.',
-    '   - "action": a concrete future task or follow-up that still needs to be done. EXCLUDE tasks already completed live on the call (e.g. "I booked it", "I already merged it") and rhetorical complaints/questions (e.g. "How do I disable...?"). Do NOT emit committed actions (explicitCommitment: true) for third-party/non-attendee mentions without participant agreement, directives or one-sided suggestions where the named person pivots without confirming, declines, or gives no verbal acceptance (use "proposal" or explicitCommitment: false, NEVER true), vague closing sign-off reiterations (e.g. "I\'ll send you those things" — use "statement" or explicitCommitment: false), or items whose commitment verb sits inside an unclearSpans garble or carries deferral qualifiers ("non-MVP", "post-MVP", "follow-up might" — preserve the deferral qualifier verbatim in item.text and set explicitCommitment: false). Set explicitCommitment to true only when the owner explicitly agreed/committed, false when merely suggested/deferred, or null if unclear. Set owner strictly to the person who will execute the task (NOT a speaker telling someone else what "you\'d have to do"), using a known participant name or null, and dueText only if explicitly mentioned (or null).',
+    '   - "decision": an explicit agreement or choice made by participants. EXCLUDE from "decision" (route to "open_question", "proposal", or "statement"): (a) deferrals or non-decisions (e.g. "before deciding anything", "let\'s see before deciding", "hold off"), (b) bare rejected proposals with no adopted replacement (e.g. "okay Monday\'s out", "then not Monday"), and (c) ephemeral UI, spreadsheet, or rating tool entries (e.g. "Input 0.5 into the costing tool", "rate each criterion").',
+    '   - "action": a concrete future task or follow-up that still needs to be done. EXCLUDE tasks already completed live on the call (e.g. "I booked it", "I already merged it") and rhetorical complaints/questions (e.g. "How do I disable...?"). Do NOT silently drop role-delegated wrap-up assignments addressed to functional roles (e.g. "Industrial Designer", "User Interface Designer", "Marketing") — resolve the speaker role if mapped earlier in the call, or emit modality "action" (with owner: null, keeping the role label in item.text, and explicitCommitment: false) or "statement". Do NOT emit committed actions (explicitCommitment: true) for third-party/non-attendee mentions without participant agreement, directives or one-sided suggestions where the named person pivots without confirming, declines, or gives no verbal acceptance (use "proposal" or explicitCommitment: false, NEVER true), vague closing sign-off reiterations (e.g. "I\'ll send you those things" — use "statement" or explicitCommitment: false), or items whose commitment verb sits inside an unclearSpans garble or carries deferral qualifiers ("non-MVP", "post-MVP", "follow-up might" — preserve the deferral qualifier verbatim in item.text and set explicitCommitment: false). Set explicitCommitment to true only when the owner explicitly agreed/committed, false when merely suggested/deferred, or null if unclear. Set owner strictly to the person who will execute the task (NOT a speaker telling someone else what "you\'d have to do"), using a known participant name or null, and dueText only if explicitly mentioned (or null).',
     '   - "proposal": a suggested option or idea not yet decided.',
     '   - "open_question": an unresolved question or open blocker.',
     '   - "statement": a factual update, status report, technical/strategic rationale, mentoring/coaching point, scheduled follow-up milestone, team/ownership roster, or live completion reported during the call (e.g. "I booked a meeting", "I just merged it", "I found the script") so downstream synthesis knows earlier tasks are already done.',
     '   - "aside": brief non-substantive banter, greetings, or logistics.',
     `3. ${chatterInstruction(chatterMode)}`,
     '4. Prose & fields: Write every item.text as crisp, complete third-person prose (NO raw "um"/"uh" fillers, stammers, false starts, or broken sentence fragments). Set context to null unless adding genuinely distinct precedent or constraint (NEVER duplicate or paraphrase item.text). Set owner ONLY on "action", "proposal", or "decision" items; owner MUST be null on "statement", "open_question", and "aside" items.',
-    '5. Grounding & provenance: Every item MUST cite one or more exact utterance IDs (e.g. ["u012"]) from Primary Transcript Turns in utteranceIds. When extracting from a stitched multi-ID turn (e.g. [u224,u226]), include ALL constituent IDs (["u224", "u226"]) that support the item. Never invent or guess utterance IDs, speaker names, or action owners. Use null for speaker/owner/context/dueText/explicitCommitment when unknown.',
-    '6. Unclear terms & ASR anomalies: NEVER write unverified repository slugs, company/vendor names, or invented acronym expansions into item.text (e.g., never convert garbled speech into an invented `*-software` repo slug, guessed database/company brand, or fabricated full name for an undefined acronym) unless explicitly clarified in Chunk Glossary Hints. Preserve the spoken/uncertain phrase verbatim in item.text (or describe generically) rather than silently adopting speculative guesses from unclearSpans.candidates, and put speculative candidates ONLY in unclearSpans ({ raw, utteranceId, candidates }). Also do not literalize paradoxical ASR splits when adjacent turns confirm the intended word (e.g. "non-board" when context confirms "onboard").',
+    '5. Grounding & provenance: Every item MUST cite 1–3 exact utterance IDs (e.g. ["u012"]) from Primary Transcript Turns in utteranceIds (never dump bloated 10+ turn spans). For every "decision" and "action" item, set evidenceQuote to a short 3–12 word verbatim quote copied from the cited turn(s) (or null when unavailable/other modalities). When extracting from a stitched multi-ID turn (e.g. [u224,u226]), include ALL constituent IDs (["u224", "u226"]) that support the item. Never invent or guess utterance IDs, speaker names, or action owners. Use null for speaker/owner/context/dueText/explicitCommitment/evidenceQuote when unknown.',
+    '6. Unclear terms & ASR anomalies: NEVER write unverified repository slugs, company/vendor names, or invented acronym expansions into item.text (e.g., never convert garbled speech into an invented `*-software` repo slug, guessed database/company brand, or fabricated full name for an undefined acronym) unless explicitly clarified in Chunk Glossary Hints. Preserve the spoken/uncertain phrase verbatim in item.text (or describe generically) rather than silently adopting speculative guesses from unclearSpans.candidates, and put speculative candidates ONLY in unclearSpans ({ raw, utteranceId, candidates }). Never copy raw nonsensical ASR garbles already flagged in unclearSpans into prose as literal established fact—either hedge them explicitly as unclear phrasing or generalize from surrounding context. Also do not literalize paradoxical ASR splits when adjacent turns confirm the intended word (e.g. "non-board" when context confirms "onboard").',
     '7. Every object property in the schema is required (use null rather than omitting nullable fields).',
     `8. ${MINUTES_PRESET_GUIDANCE[normalizedPreset]}`,
   ];
@@ -236,9 +260,11 @@ function formatMinutesChunkPromptLines(
     retryInstruction = '',
   } = {},
 ) {
+  const safeTitle = inert(title).trim() || 'Untitled Meeting';
+  const safeParticipants = participants.map((p) => inert(p).trim()).filter(Boolean);
   const lines = [
-    `Meeting Title: ${title}`,
-    `Known Speakers & Attendees: ${participants.length > 0 ? participants.join(', ') : '(none)'}`,
+    `Meeting Title: ${safeTitle}`,
+    `Known Speakers & Attendees: ${safeParticipants.length > 0 ? safeParticipants.join(', ') : '(none)'}`,
   ];
 
   const safeGlossaryHintLines = includeGlossary
@@ -488,7 +514,7 @@ export async function generateMeetingMinutes({
 
     const result = await generateTextImpl({
       model: languageModel,
-      output: Output.object({ schema: MinutesChunkOutputSchema }),
+      output: Output.object({ schema: MinutesExtractionChunkOutputSchema }),
       system: systemPrompt,
       prompt,
       temperature: resolvedTemperature,
@@ -503,7 +529,7 @@ export async function generateMeetingMinutes({
       throw filterErr;
     }
 
-    return MinutesChunkOutputSchema.parse(result.output);
+    return MinutesExtractionChunkOutputSchema.parse(result.output);
   }
 
   function prepareChunkOutput(output, subChunk) {

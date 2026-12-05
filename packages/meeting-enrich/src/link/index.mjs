@@ -75,9 +75,13 @@ export function extractExplicitReferences({ minutes, calendar = null, userNotes 
   }
 
   if (calendar) {
+    collectMatches(calendar.htmlLink, URL_RE, urls);
     for (const link of calendar.links || []) {
       collectMatches(link, URL_RE, urls);
       collectMatches(link, ISSUE_KEY_RE, keys);
+    }
+    for (const att of calendar.attachments || []) {
+      collectMatches(att?.fileUrl, URL_RE, urls);
     }
     collectMatches(calendar.description, URL_RE, urls);
     collectMatches(calendar.description, ISSUE_KEY_RE, keys);
@@ -94,30 +98,49 @@ export function extractExplicitReferences({ minutes, calendar = null, userNotes 
   };
 }
 
+const ACTIONABLE_CALENDAR_URL_RE =
+  /(?:docs\.google\.com|drive\.google\.com|confluence|jira|github\.com|atlassian\.net\/(?:wiki|browse)|\/wiki\/|\/browse\/|\/pull\/|\/issues\/)/i;
+const MEET_OR_CALENDAR_URL_RE =
+  /^https?:\/\/(?:meet\.google\.com|www\.google\.com\/calendar|calendar\.google\.com)\//i;
+
+function extractActionableDescriptionUrls(calendar) {
+  if (!calendar || typeof calendar.description !== 'string' || !calendar.description.trim()) {
+    return [];
+  }
+  const found = new Set();
+  collectMatches(calendar.description, URL_RE, found);
+  return [...found].filter(
+    (u) => !MEET_OR_CALENDAR_URL_RE.test(u) && ACTIONABLE_CALENDAR_URL_RE.test(u),
+  );
+}
+
 export function buildDiscoveryPrompt({
   minutes,
   calendar = null,
   userNotes = '',
   vaultDir = '',
+  implicitContext = null,
 } = {}) {
   const explicit = extractExplicitReferences({ minutes, calendar, userNotes });
+  const actionableDescUrls = extractActionableDescriptionUrls(calendar);
   const lines = [
     'You are a strict READ-ONLY meeting context discovery agent.',
-    'Investigate the workspace vault and available read-only knowledge sources (vault notes, tickets, docs, glossary/dictionary tools) to surface high-signal context that is NOT already explicitly linked in the meeting inputs.',
+    'Investigate the workspace vault and available read-only knowledge sources (vault notes, attached docs, tickets, wiki pages, glossary/dictionary tools) to surface high-signal context that is NOT already explicitly linked in the meeting inputs.',
     '',
     'Focus on five discovery targets:',
     '1. implicit_artifact: Implicit references to specs, RFCs, tickets, PRs, or notes mentioned without explicit links.',
     '2. ungrounded_claim: Contested or unverified spec/metric/policy claims that can be verified or refuted against authoritative docs.',
-    '3. decision_continuity: Prior decisions in vault notes or tickets that current meeting decisions continue, supersede ("supersedes_prior"), or contradict ("contradicts_prior").',
+    '3. decision_continuity: Prior decisions in vault notes, recurring series notes, or tickets that current meeting decisions continue, supersede ("supersedes_prior"), or contradict ("contradicts_prior").',
     '4. action_duplicate: Meeting action items that duplicate or block existing open issues ("duplicate_issue", "blocks").',
     '5. unclear_term: Unclear ASR spans ("unclearSpans") or ambiguous domain terms resolved by real artifacts.',
     '',
     'STRICT RULES:',
     '- Read-only investigation ONLY. Never attempt to edit, create, update, delete, comment, or transition any file or external ticket.',
     '- Budget tool calls conservatively: aim for <= 12 focused read/search tool calls total, then immediately invoke `submit_links` before hitting step or timeout limits.',
-    '- Prefer `read`, `glob`, and `grep` for vault files, read-only MCP/Code Mode tools when available, and simple unchained CLI commands (`jira show`, `jira search`, `rg`).',
+    '- Prefer `read`, `glob`, and `grep` for vault files, read-only MCP/Code Mode tools when available, and simple unchained CLI commands (`jira show`, `jira search`, `rg`, `gws docs documents get`, `gws drive files get`, `gws drive files export`, `gws drive files list`, `gws calendar events list`, `acli confluence page view`, `acli jira workitem view`, `acli jira workitem search`).',
+    "- For `gws` JSON arguments, ALWAYS use single-quoted `--params '{...}'` (e.g. `gws docs documents get --params '{\"documentId\":\"<ID>\"}'` or `gws drive files export --params '{\"fileId\":\"<ID>\",\"mimeType\":\"text/plain\"}'`). NEVER use backslash-escaped `\\\"` inside double quotes — backslashes and shell metacharacters are blocked. Never pass `-o`/`--output` to `gws` or `-w`/`--web` to `acli`.",
     '- NEVER use shell `for` loops, pipes (`|`), `;`, `&&`, command substitution, redirections, or `uv run` — chained or complex shell commands are blocked.',
-    '- Do NOT re-report URLs or issue keys already explicitly listed in the Exclude section below unless resolving a contradiction/supersession.',
+    '- Do NOT re-report raw URLs or issue keys already explicitly listed in the Exclude section below as bare links unless inspecting their contents resolves a cue, uncovers linked decisions/specs, or resolves a contradiction/supersession.',
     '- Every entry in "verified" MUST include a non-empty verbatim "evidenceQuote" copied directly from the file or tool output you read.',
     '- Keep output concise and anti-spam: at most 10 "verified" links and at most 3 "possibleRelated" links.',
     '- Allowed "relation" values ONLY: "resolves_reference", "prior_decision", "supersedes_prior", "contradicts_prior", "duplicate_issue", "blocks", "background_spec".',
@@ -133,6 +156,12 @@ export function buildDiscoveryPrompt({
   if (calendar && calendar.matched) {
     lines.push('', '## Calendar Metadata');
     if (calendar.title) lines.push(`- eventTitle: ${calendar.title}`);
+    if (calendar.recurringEventId) {
+      lines.push(`- recurringEventId: ${calendar.recurringEventId}`);
+    }
+    if (calendar.location) {
+      lines.push(`- location: ${calendar.location}`);
+    }
     if (calendar.organizer?.name || calendar.organizer?.email) {
       lines.push(
         `- organizer: ${[calendar.organizer.name, calendar.organizer.email].filter(Boolean).join(' ')}`,
@@ -147,6 +176,56 @@ export function buildDiscoveryPrompt({
     }
     if (calendar.description) {
       lines.push(`- description: ${calendar.description.slice(0, 1000)}`);
+    }
+
+    const attachments = Array.isArray(calendar.attachments) ? calendar.attachments : [];
+    const hasLeads =
+      Boolean(calendar.recurringEventId) ||
+      Boolean(calendar.location) ||
+      attachments.length > 0 ||
+      actionableDescUrls.length > 0;
+    if (hasLeads) {
+      lines.push('', '## Active Calendar Inspection Leads');
+      if (calendar.recurringEventId) {
+        lines.push(
+          `- Recurring series (${calendar.recurringEventId}): search vault notes and prior instances via \`gws calendar events list --params '{"calendarId":"primary","q":"${String(calendar.title || '').replace(/'/g, '')}"}'\` for prior decisions and continuity.`,
+        );
+      }
+      if (calendar.location) {
+        lines.push(`- Event location lead: ${calendar.location}`);
+      }
+      for (const att of attachments) {
+        const metaParts = [
+          att.title ? `title=${JSON.stringify(att.title)}` : null,
+          att.mimeType ? `mimeType=${att.mimeType}` : null,
+          att.fileId ? `fileId=${att.fileId}` : null,
+          att.fileUrl ? `fileUrl=${att.fileUrl}` : null,
+        ].filter(Boolean);
+        lines.push(`- Attachment: ${metaParts.join(' | ')}`);
+        if (att.fileId) {
+          if (att.mimeType === 'application/vnd.google-apps.document') {
+            lines.push(
+              `  - Inspect via: \`gws docs documents get --params '{"documentId":"${att.fileId}"}'\` or \`gws drive files export --params '{"fileId":"${att.fileId}","mimeType":"text/plain"}'\``,
+            );
+          } else {
+            lines.push(
+              `  - Inspect via: \`gws drive files get --params '{"fileId":"${att.fileId}","fields":"id,name,mimeType,webViewLink"}'\` or \`gws drive files export --params '{"fileId":"${att.fileId}","mimeType":"text/plain"}'\``,
+            );
+          }
+        }
+      }
+      for (const url of actionableDescUrls) {
+        lines.push(`- Actionable description URL (inspect contents): ${url}`);
+      }
+    }
+  }
+
+  if (implicitContext && typeof implicitContext === 'object') {
+    const notePaths = Array.isArray(implicitContext.matchedNotes)
+      ? implicitContext.matchedNotes.map((n) => n?.relPath).filter(Boolean)
+      : [];
+    if (notePaths.length > 0) {
+      lines.push('', '## Matched Prior Vault Notes (Inspect)', ...notePaths.map((p) => `- ${p}`));
     }
   }
 
@@ -341,6 +420,7 @@ export async function discoverMeetingLinks({
   userNotes = '',
   vaultDir = process.cwd(),
   allowedReadRoots = [],
+  implicitContext = null,
   agentCmd,
   allowedCommands = DEFAULT_ALLOWED_COMMANDS,
   timeoutMs = 120000,
@@ -360,6 +440,7 @@ export async function discoverMeetingLinks({
     calendar: validatedCalendar,
     userNotes,
     vaultDir: resolvedVaultDir,
+    implicitContext,
   });
 
   let submitServer = null;

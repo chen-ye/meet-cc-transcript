@@ -2,7 +2,14 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import process from 'node:process';
 
-import { matchMeetingCalendar, toCalendarV1Payload, writeJsonAtomic } from '../calendar/index.mjs';
+import {
+  exportGoogleDocText,
+  extractRelatedCalendarTerms,
+  fetchRelatedCalendarTerms,
+  matchMeetingCalendar,
+  toCalendarV1Payload,
+  writeJsonAtomic,
+} from '../calendar/index.mjs';
 import { loadEnrichConfig } from '../config.mjs';
 import {
   buildOrLoadGlossaryIndex,
@@ -62,6 +69,115 @@ async function fileExists(filePath) {
   } catch {
     return false;
   }
+}
+
+function mergeUniqueRoots(listA = [], listB = []) {
+  const out = [];
+  const seen = new Set();
+  for (const r of [...listA, ...listB]) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    if (!seen.has(r)) {
+      seen.add(r);
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+function buildBoundedImplicitContext({
+  matchedNotes = [],
+  attachedDocs = [],
+  siblingEvents = [],
+  maxChars = 1800,
+} = {}) {
+  const hasNotes = Array.isArray(matchedNotes) && matchedNotes.length > 0;
+  const hasDocs = Array.isArray(attachedDocs) && attachedDocs.length > 0;
+  const hasSiblings = Array.isArray(siblingEvents) && siblingEvents.length > 0;
+  if (!hasNotes && !hasDocs && !hasSiblings) {
+    return null;
+  }
+
+  const lines = [];
+  if (hasNotes) {
+    lines.push('Prior Vault Notes:');
+    for (const note of matchedNotes.slice(0, 3)) {
+      const snippet = typeof note.excerpt === 'string' ? note.excerpt.slice(0, 220).trim() : '';
+      lines.push(`- ${note.title || note.relPath}: ${snippet}`);
+    }
+  }
+  if (hasDocs) {
+    lines.push('Attached Calendar Docs:');
+    for (const doc of attachedDocs.slice(0, 2)) {
+      const snippet = typeof doc.text === 'string' ? doc.text.slice(0, 320).trim() : '';
+      lines.push(`- ${doc.title || doc.fileId}: ${snippet}`);
+    }
+  }
+  if (hasSiblings) {
+    const titles = siblingEvents
+      .map((s) => s?.title)
+      .filter(Boolean)
+      .slice(0, 4);
+    if (titles.length > 0) {
+      lines.push(`Related Calendar Meetings: ${titles.join('; ')}`);
+    }
+  }
+
+  let summaryText = lines.join('\n').trim();
+  if (summaryText.length > maxChars) {
+    summaryText = `${summaryText.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+  }
+
+  return {
+    summaryText,
+    matchedNotes: matchedNotes.slice(0, 5),
+    attachedDocs: attachedDocs.map((d) => ({
+      fileId: d.fileId,
+      title: d.title || '',
+      excerpt: typeof d.text === 'string' ? d.text.slice(0, 500) : '',
+    })),
+    siblingEvents: siblingEvents.slice(0, 6),
+  };
+}
+
+async function collectOptionalAttachedDocs({
+  calendar,
+  gwsCommand = 'gws',
+  gwsRunner,
+  events = null,
+  eventsFile = '',
+} = {}) {
+  if (!calendar?.matched || !Array.isArray(calendar.attachments) || calendar.attachments.length === 0) {
+    return [];
+  }
+  const liveGwsEnabled =
+    typeof gwsRunner === 'function' ||
+    (!events && !eventsFile && typeof gwsCommand === 'string' && Boolean(gwsCommand.trim()));
+  if (!liveGwsEnabled) {
+    return [];
+  }
+
+  const docs = [];
+  for (const att of calendar.attachments) {
+    if (docs.length >= 3) break;
+    if (!att || !att.fileId) continue;
+    if (att.mimeType && att.mimeType !== 'application/vnd.google-apps.document') {
+      continue;
+    }
+    const exported = await exportGoogleDocText(att.fileId, {
+      command: gwsCommand,
+      runner: gwsRunner,
+      maxChars: 2500,
+      timeoutMs: 8000,
+    });
+    if (exported && exported.text) {
+      docs.push({
+        fileId: att.fileId,
+        title: att.title || '',
+        text: exported.text,
+      });
+    }
+  }
+  return docs;
 }
 
 async function readOptionalAllowedCommands(configPath, exists) {
@@ -153,6 +269,7 @@ export async function runSessionEnrich({
   model,
   registry = null,
   generateTextImpl,
+  fetchImpl = globalThis.fetch,
   configPath = '',
   env = process.env,
   homeDir = os.homedir(),
@@ -235,6 +352,30 @@ export async function runSessionEnrich({
     config.link?.acpCommand ||
     '';
 
+  const allowedReadRoots = Array.isArray(config.link?.allowedReadRoots)
+    ? config.link.allowedReadRoots
+    : [];
+  const implicitCfg = config.glossary?.implicit || {
+    enabled: false,
+    vault: true,
+    workspaceRoots: [],
+    calendarWindowDays: 14,
+    maxMatchedNotes: 5,
+    confluence: {
+      enabled: false,
+      urlEnv: 'CONFLUENCE_URL',
+      usernameEnv: 'CONFLUENCE_USERNAME',
+      tokenEnv: 'CONFLUENCE_API_TOKEN',
+      timeoutMs: 4000,
+    },
+  };
+  const implicitEnabled = Boolean(implicitCfg.enabled);
+  const implicitVaultDir = implicitEnabled && implicitCfg.vault ? paths.vaultDir : '';
+  const implicitWorkspaceRoots = implicitEnabled
+    ? mergeUniqueRoots(implicitCfg.workspaceRoots || [], allowedReadRoots)
+    : [];
+  const excludeNotePaths = [paths.notePath, paths.artifactsDir].filter(Boolean);
+
   const requestedStages =
     stages !== null && stages !== undefined && stages !== ''
       ? stages
@@ -309,6 +450,9 @@ export async function runSessionEnrich({
           sources: config.glossary?.sources || [],
           calendar: cachedCalendar,
           confusionPairsInfo: pairsInfo,
+          vaultDir: implicitVaultDir,
+          excludeNotePaths,
+          workspaceRoots: implicitWorkspaceRoots,
           homeDir,
           env,
         });
@@ -368,6 +512,7 @@ export async function runSessionEnrich({
           calendarHash: sha256Json(cachedCalendar || null),
           userNotesSha256,
           acpCommand: effectiveAcpCmd,
+          allowedReadRoots,
         });
         const lnkHit =
           !force &&
@@ -481,6 +626,7 @@ export async function runSessionEnrich({
   try {
     // 1. Calendar stage
     let activeCalendar = cachedCalendar;
+    let fetchedCalendarEvents = null;
     if (activeStages.includes('calendar')) {
       currentStage = 'calendar';
       const calCacheHit =
@@ -524,9 +670,16 @@ export async function runSessionEnrich({
             startTime: transcript.startTime,
             events,
             eventsFile,
+            padDays:
+              implicitEnabled && implicitCfg.calendarWindowDays > 0
+                ? implicitCfg.calendarWindowDays
+                : 2,
             gwsCommand: config.calendar?.gwsCommand || 'gws',
             configCalendarId: config.calendar?.calendarId || '',
             runner: gwsRunner,
+            onEventsFetched: (evs) => {
+              fetchedCalendarEvents = evs;
+            },
             onWarning: (msg) => {
               runState.warnings = [...(runState.warnings || []), msg];
             },
@@ -571,17 +724,57 @@ export async function runSessionEnrich({
       }
     }
 
+    // Optional pre-Stage-1 implicit context (related +/-14d calendar events & bounded attached Google Docs)
+    let relatedCalendarContext = { siblingEvents: [], relatedCalendarTerms: [] };
+    let attachedDocs = [];
+    if (implicitEnabled) {
+      if (activeCalendar?.matched && implicitCfg.calendarWindowDays > 0) {
+        relatedCalendarContext = Array.isArray(fetchedCalendarEvents)
+          ? extractRelatedCalendarTerms(activeCalendar, fetchedCalendarEvents, {
+              windowDays: implicitCfg.calendarWindowDays,
+            })
+          : await fetchRelatedCalendarTerms({
+              calendar: activeCalendar,
+              events,
+              eventsFile,
+              windowDays: implicitCfg.calendarWindowDays,
+              gwsCommand: config.calendar?.gwsCommand || 'gws',
+              configCalendarId: config.calendar?.calendarId || '',
+              runner: gwsRunner,
+            });
+      }
+      attachedDocs = await collectOptionalAttachedDocs({
+        calendar: activeCalendar,
+        gwsCommand: config.calendar?.gwsCommand || 'gws',
+        gwsRunner,
+        events,
+        eventsFile,
+      });
+    }
+
     // 2. Glossary stage
     let activeGlossary = cachedGlossary;
+    let matchedVaultNotes = [];
     if (activeStages.includes('glossary')) {
       currentStage = 'glossary';
       const glossaryIndex = await buildOrLoadGlossaryIndex({
         config,
         configPath: loadedCfg.configPath,
         calendar: activeCalendar,
+        transcript,
+        implicit: implicitCfg,
+        vaultDir: implicitVaultDir,
+        excludeNotePaths,
+        workspaceRoots: implicitWorkspaceRoots,
+        relatedCalendarTerms: relatedCalendarContext.relatedCalendarTerms,
+        attachedDocs,
+        fetchImpl,
         env,
         homeDir,
       });
+      matchedVaultNotes = Array.isArray(glossaryIndex.matchedNotes)
+        ? glossaryIndex.matchedNotes
+        : [];
 
       const glossaryFingerprint = sha256Json({
         version: 1,
@@ -653,6 +846,37 @@ export async function runSessionEnrich({
       }
     }
 
+    const isAppleMinutes =
+      typeof effectiveMinutesModel === 'string' &&
+      effectiveMinutesModel.toLowerCase().startsWith('apple:');
+    const isAppleSummarize =
+      typeof effectiveSummarizeModel === 'string' &&
+      effectiveSummarizeModel.toLowerCase().startsWith('apple:');
+    const implicitMinutesContext = implicitEnabled
+      ? buildBoundedImplicitContext({
+          matchedNotes: matchedVaultNotes,
+          attachedDocs,
+          siblingEvents: relatedCalendarContext.siblingEvents,
+          maxChars: isAppleMinutes ? 600 : 1800,
+        })
+      : null;
+    const implicitLinkContext = implicitEnabled
+      ? buildBoundedImplicitContext({
+          matchedNotes: matchedVaultNotes,
+          attachedDocs,
+          siblingEvents: relatedCalendarContext.siblingEvents,
+          maxChars: 1800,
+        })
+      : null;
+    const implicitSummaryContext = implicitEnabled
+      ? buildBoundedImplicitContext({
+          matchedNotes: matchedVaultNotes,
+          attachedDocs,
+          siblingEvents: relatedCalendarContext.siblingEvents,
+          maxChars: isAppleSummarize ? 600 : 1800,
+        })
+      : null;
+
     // 3. Minutes stage (Stage 1)
     let activeMinutes = cachedMinutes;
     if (activeStages.includes('minutes')) {
@@ -708,6 +932,7 @@ export async function runSessionEnrich({
           calendar: activeCalendar,
           glossary: activeGlossary,
           userNotes: normalizedUserNotes,
+          ...(implicitMinutesContext ? { implicitContext: implicitMinutesContext } : {}),
           config,
           model,
           modelSpec: effectiveMinutesModel,
@@ -846,6 +1071,7 @@ export async function runSessionEnrich({
           calendarHash: sha256Json(activeCalendar || null),
           userNotesSha256,
           acpCommand: effectiveAcpCmd,
+          allowedReadRoots,
         });
 
         const lnkCacheHit =
@@ -894,6 +1120,8 @@ export async function runSessionEnrich({
             calendar: activeCalendar,
             userNotes: normalizedUserNotes,
             vaultDir: paths.vaultDir || paths.obsidianRoot || process.cwd(),
+            allowedReadRoots,
+            ...(implicitLinkContext ? { implicitContext: implicitLinkContext } : {}),
             agentCmd: effectiveAcpCmd,
             allowedCommands,
             timeoutMs: config.link?.timeoutMs ?? 120000,
@@ -1076,6 +1304,7 @@ export async function runSessionEnrich({
             confusionPairs: pairsInfo.pairs,
             userNotes: parentNoteMarkdown,
             parentNoteMarkdown,
+            ...(implicitSummaryContext ? { implicitContext: implicitSummaryContext } : {}),
             config,
             model,
             modelSpec: effectiveSummarizeModel,

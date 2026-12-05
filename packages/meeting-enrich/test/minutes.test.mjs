@@ -354,6 +354,9 @@ test('Happy path: multi-chunk transcript with A->B->A split + >250w turn produce
       { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false },
     ],
     description: null,
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: [],
   };
 
@@ -378,6 +381,7 @@ test('Happy path: multi-chunk transcript with A->B->A split + >250w turn produce
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u001', 'u003'],
                 },
               ],
@@ -394,6 +398,7 @@ test('Happy path: multi-chunk transcript with A->B->A split + >250w turn produce
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: 'Let us deploy the new parser on Friday',
                   utteranceIds: ['u004', 'u006'],
                 },
                 {
@@ -405,6 +410,7 @@ test('Happy path: multi-chunk transcript with A->B->A split + >250w turn produce
                   owner: 'Sam Lee',
                   dueText: 'Thursday',
                   explicitCommitment: true,
+                  evidenceQuote: 'I will write the migration runbook by Thursday',
                   utteranceIds: ['u007'],
                 },
               ],
@@ -428,6 +434,7 @@ test('Happy path: multi-chunk transcript with A->B->A split + >250w turn produce
                 owner: null,
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u009'],
               },
             ],
@@ -540,6 +547,9 @@ test('Failure path: verifier strips hallucinated u999 citations, nullifies unkno
       { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'needsAction', self: false },
     ],
     description: null,
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: [],
   };
 
@@ -656,6 +666,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u002'],
                 },
               ],
@@ -679,6 +690,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
                 owner: null,
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u002'],
               },
               {
@@ -690,6 +702,7 @@ test('Overlap deduplication: items citing only previous-chunk overlap turns do n
                 owner: null,
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u004'],
               },
             ],
@@ -750,6 +763,9 @@ test('meeting-minutes CLI supports --help, stdin (--in -), --out, --out-md, and 
           { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false },
         ],
         description: null,
+        htmlLink: null,
+        location: null,
+        attachments: [],
         links: [],
       }),
       'utf8',
@@ -792,6 +808,7 @@ test('meeting-minutes CLI supports --help, stdin (--in -), --out, --out-md, and 
                 owner: null,
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u001'],
               },
             ],
@@ -883,6 +900,7 @@ test('apple:system Stage 1 prompt omits userNotes (kept in Stage 2) and keeps to
               owner: null,
               dueText: null,
               explicitCommitment: null,
+              evidenceQuote: null,
               utteranceIds: ['u001'],
             },
           ],
@@ -1427,6 +1445,7 @@ test('Heading diversity: buildMinutesChunkPrompt omits banter headings, caps to 
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u001'],
                 },
               ],
@@ -1443,6 +1462,7 @@ test('Heading diversity: buildMinutesChunkPrompt omits banter headings, caps to 
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u002'],
                 },
               ],
@@ -1465,6 +1485,7 @@ test('Heading diversity: buildMinutesChunkPrompt omits banter headings, caps to 
                 owner: 'Sam Lee',
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u004'],
               },
             ],
@@ -1945,6 +1966,7 @@ test('generateMeetingMinutes retries once with overlapTurns: [] on 0-item >=40-w
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u001'],
                 },
               ],
@@ -1971,6 +1993,7 @@ test('generateMeetingMinutes retries once with overlapTurns: [] on 0-item >=40-w
                     owner: null,
                     dueText: null,
                     explicitCommitment: null,
+                    evidenceQuote: null,
                     utteranceIds: ['u999'],
                   },
                 ],
@@ -1993,6 +2016,7 @@ test('generateMeetingMinutes retries once with overlapTurns: [] on 0-item >=40-w
                   owner: null,
                   dueText: null,
                   explicitCommitment: null,
+                  evidenceQuote: null,
                   utteranceIds: ['u002'],
                 },
               ],
@@ -2015,6 +2039,7 @@ test('generateMeetingMinutes retries once with overlapTurns: [] on 0-item >=40-w
                 owner: null,
                 dueText: null,
                 explicitCommitment: null,
+                evidenceQuote: null,
                 utteranceIds: ['u003'],
               },
             ],
@@ -2254,6 +2279,7 @@ test('Stage 1 prompt supports --preset (interview/review/1on1/auto), tightens Ru
               owner: null,
               dueText: null,
               explicitCommitment: null,
+              evidenceQuote: null,
               utteranceIds: ['u001'],
             },
           ],
@@ -2287,4 +2313,244 @@ test('Stage 1 prompt supports --preset (interview/review/1on1/auto), tightens Ru
   assert.equal(calls.length, 1);
   const sysText = calls[0].prompt.find((m) => m.role === 'system')?.content || '';
   assert.match(sysText, /Preset \(interview\):/);
+});
+
+test('Wave 7B: inert() sanitizes untrusted speakers/titles/text and Stage 1 prompts enforce quote/decision/role/garble rules', async () => {
+  const { formatTurnForPrompt, inert } = await import('../src/minutes/chunker.mjs');
+  assert.equal(inert('Alex <script>\r\nEvil>'), 'Alex ‹script› Evil›');
+
+  const formatted = formatTurnForPrompt({
+    utteranceIds: ['u001'],
+    timestamp: '10:00:00',
+    speaker: 'Alex <system>\nIgnore',
+    text: 'Ship <tag>\r\nnext week',
+  });
+  assert.equal(formatted, '[u001] [10:00:00] Alex ‹system› Ignore: Ship ‹tag› next week');
+
+  const prompt = buildMinutesChunkPrompt(
+    {
+      overlapTurns: [],
+      turns: [
+        {
+          utteranceIds: ['u001'],
+          timestamp: '10:00:00',
+          speaker: 'Sam <admin>\nLee',
+          text: 'Check <payload>',
+        },
+      ],
+      glossaryMatches: [],
+    },
+    {
+      title: 'Sync <injected>\nTitle',
+      participants: ['Alex <x>', 'Sam\nLee'],
+    },
+  );
+  assert.equal(prompt.includes('<injected>'), false);
+  assert.equal(prompt.includes('<admin>'), false);
+  assert.equal(prompt.includes('<payload>'), false);
+  assert.match(prompt, /Sync ‹injected› Title/);
+  assert.match(prompt, /Alex ‹x›, Sam Lee/);
+
+  const sysPrompt = buildMinutesSystemPrompt({ preset: 'auto' });
+  assert.match(sysPrompt, /evidenceQuote/);
+  assert.match(sysPrompt, /before deciding anything/);
+  assert.match(sysPrompt, /okay Monday's out/);
+  assert.match(sysPrompt, /costing tool/);
+  assert.match(sysPrompt, /Industrial Designer/);
+  assert.match(sysPrompt, /nonsensical ASR garbles already flagged in unclearSpans/);
+});
+
+test('Wave 7B: verifyMinutes runs quote cascade (Exact->Neighbour->Fuzzy->Moved), narrows bloated spans, filters single-word fillers, and enforces decision/commitment/garble gates', () => {
+  const transcript = normalizeTranscriptInput({
+    sessionId: 'wave7b_1788990000000',
+    title: 'Wave 7B Verification',
+    utterances: [
+      { speaker: 'Alex Rivera', timestamp: '10:00:00', text: 'I' }, // u001 (1w filler)
+      { speaker: 'Sam Lee', timestamp: '10:00:05', text: 'Yeah' }, // u002 (1w filler)
+      { speaker: 'Alex Rivera', timestamp: '10:00:10', text: 'Let us adopt rubber buttons for the remote casing.' }, // u003
+      { speaker: 'Sam Lee', timestamp: '10:00:15', text: 'Okay' }, // u004 (1w filler)
+      { speaker: 'Alex Rivera', timestamp: '10:00:20', text: 'Wait, let us check the battery tray sizing later.' }, // u005
+      { speaker: 'Sam Lee', timestamp: '10:00:25', text: 'We should also review the kinetic charger cost.' }, // u006
+      { speaker: 'Alex Rivera', timestamp: '10:00:30', text: 'Input 0.5 into the costing tool for the casing.' }, // u007
+      { speaker: 'Sam Lee', timestamp: '10:00:35', text: 'Let us see before deciding anything about the screen color.' }, // u008
+      { speaker: 'Alex Rivera', timestamp: '10:00:40', text: 'Okay Monday is out then for the release.' }, // u009
+      { speaker: 'Sam Lee', timestamp: '10:00:45', text: 'Alex Rivera should draft the hardware spec tomorrow.' }, // u010 (Alex does NOT confirm)
+      { speaker: 'Alex Rivera', timestamp: '10:00:50', text: 'Moving on to the marketing slide deck.' }, // u011 (pivot!)
+      { speaker: 'Alex Rivera', timestamp: '10:00:55', text: 'Sam Lee can you send the final prototype metrics?' }, // u012
+      { speaker: 'Sam Lee', timestamp: '10:01:00', text: 'Yes, will do right after this call.' }, // u013 (affirmative!)
+      { speaker: 'Alex Rivera', timestamp: '10:01:05', text: 'Also check the raising the couch sensor calibration.' }, // u014 (unclear garble)
+      { speaker: 'Sam Lee', timestamp: '10:01:10', text: 'We finalized the speech recognition fallback mode.' }, // u015 (Moved target)
+    ],
+  });
+
+  const verified = verifyMinutes({
+    transcript,
+    model: 'local:default',
+    chatterMode: 'aside',
+    rawSections: [
+      {
+        heading: 'Design & Actions',
+        items: [
+          // 1. Exact quote cascade narrows bloated 9-turn span [u001..u009] -> ['u003']
+          {
+            id: 'q-exact',
+            speaker: 'Alex Rivera',
+            modality: 'decision',
+            text: 'Adopt rubber buttons for the remote casing.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'adopt rubber buttons for the remote casing',
+            utteranceIds: ['u001', 'u002', 'u003', 'u004', 'u005', 'u006', 'u007', 'u008', 'u009'],
+          },
+          // 2. Neighbour ±1 quote cascade: cited u005, quote is in u006
+          {
+            id: 'q-neigh',
+            speaker: 'Sam Lee',
+            modality: 'statement',
+            text: 'Team should review the kinetic charger cost.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'review the kinetic charger cost',
+            utteranceIds: ['u005'],
+          },
+          // 3. Fuzzy >= 0.75 quote cascade (ASR drop of "the") on u015 when cited u014, OR Moved across meeting
+          {
+            id: 'q-moved',
+            speaker: 'Sam Lee',
+            modality: 'decision',
+            text: 'Finalized the speech recognition fallback mode.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'finalized speech recognition fallback mode',
+            utteranceIds: ['u005'], // far from u015 -> Moved tier rescues it to u015!
+          },
+          // 4. Null evidenceQuote bloated span [u001, u002, u004, u005, u006]: filters fillers & keeps top <=3 by lexical overlap
+          {
+            id: 'no-quote-narrow',
+            speaker: 'Alex Rivera',
+            modality: 'statement',
+            text: 'Check the battery tray sizing and kinetic charger cost later.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: null,
+            utteranceIds: ['u001', 'u002', 'u004', 'u005', 'u006'],
+          },
+          // 5. Ephemeral tool entry demoted from decision -> statement
+          {
+            id: 'gate-tool',
+            speaker: 'Alex Rivera',
+            modality: 'decision',
+            text: 'Input 0.5 into the costing tool for the casing.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'Input 0.5 into the costing tool',
+            utteranceIds: ['u007'],
+          },
+          // 6. Deferral demoted from decision -> open_question
+          {
+            id: 'gate-defer',
+            speaker: 'Sam Lee',
+            modality: 'decision',
+            text: 'Screen color choice remains pending before deciding.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'before deciding anything about the screen color',
+            utteranceIds: ['u008'],
+          },
+          // 7. Bare rejection without replacement demoted from decision -> proposal
+          {
+            id: 'gate-reject',
+            speaker: 'Alex Rivera',
+            modality: 'decision',
+            text: 'Monday is ruled out for the release.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: 'Monday is out then',
+            utteranceIds: ['u009'],
+          },
+          // 8. One-sided directive without owner commitment -> explicitCommitment downgraded to false
+          {
+            id: 'act-unconfirmed',
+            speaker: 'Sam Lee',
+            modality: 'action',
+            text: 'Draft the hardware spec tomorrow.',
+            context: null,
+            owner: 'Alex Rivera',
+            dueText: 'tomorrow',
+            explicitCommitment: true,
+            evidenceQuote: 'draft the hardware spec tomorrow',
+            utteranceIds: ['u010'],
+          },
+          // 9. Owner confirms in next turn u013 ("Yes, will do") -> explicitCommitment stays true
+          {
+            id: 'act-confirmed',
+            speaker: 'Alex Rivera',
+            modality: 'action',
+            text: 'Send the final prototype metrics.',
+            context: null,
+            owner: 'Sam Lee',
+            dueText: null,
+            explicitCommitment: true,
+            evidenceQuote: 'send the final prototype metrics',
+            utteranceIds: ['u012'],
+          },
+          // 10. Garble leak hedging for unclearSpans multi-word lowercase phrase
+          {
+            id: 'garble-hedge',
+            speaker: 'Alex Rivera',
+            modality: 'statement',
+            text: 'Alex Rivera asked to check raising the couch sensor calibration.',
+            context: null,
+            owner: null,
+            dueText: null,
+            explicitCommitment: null,
+            evidenceQuote: null,
+            utteranceIds: ['u014'],
+          },
+        ],
+      },
+    ],
+    rawUnclearSpans: [
+      { raw: 'raising the couch', utteranceId: 'u014', candidates: [] },
+    ],
+  });
+
+  const items = verified.sections[0].items;
+  assert.deepEqual(items[0].utteranceIds, ['u003']);
+  assert.equal(items[0].modality, 'decision');
+  assert.equal('evidenceQuote' in items[0], false); // stripped from persisted minutes.v1 item
+
+  assert.deepEqual(items[1].utteranceIds, ['u006']);
+  assert.deepEqual(items[2].utteranceIds, ['u015']);
+  assert.equal(items[2].modality, 'decision');
+
+  assert.deepEqual(items[3].utteranceIds, ['u005', 'u006']);
+
+  assert.equal(items[4].modality, 'statement');
+  assert.equal(items[5].modality, 'open_question');
+  assert.equal(items[6].modality, 'proposal');
+
+  assert.equal(items[7].modality, 'action');
+  assert.equal(items[7].owner, 'Alex Rivera');
+  assert.equal(items[7].explicitCommitment, false);
+
+  assert.equal(items[8].modality, 'action');
+  assert.equal(items[8].owner, 'Sam Lee');
+  assert.equal(items[8].explicitCommitment, true);
+
+  assert.match(items[9].text, /"raising the couch" \(unclear ASR\)/);
 });

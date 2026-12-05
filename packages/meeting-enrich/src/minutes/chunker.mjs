@@ -40,11 +40,19 @@ export function resolveChunkBudget(
   };
 }
 
+export function inert(value) {
+  return String(value ?? '')
+    .replace(/</g, '‹')
+    .replace(/>/g, '›')
+    .replace(/[\r\n]+/g, ' ');
+}
+
 export function formatTurnForPrompt(turn) {
   const ids = Array.isArray(turn.utteranceIds) ? turn.utteranceIds.join(',') : '';
-  const ts = turn.timestamp || '00:00:00';
-  const speaker = turn.speaker || 'Speaker';
-  return `[${ids}] [${ts}] ${speaker}: ${turn.text}`;
+  const ts = inert(turn.timestamp || '00:00:00').trim() || '00:00:00';
+  const speaker = inert(turn.speaker || 'Speaker').trim() || 'Speaker';
+  const text = inert(turn.text ?? '').trim();
+  return `[${ids}] [${ts}] ${speaker}: ${text}`;
 }
 
 function escapeRegExp(str) {

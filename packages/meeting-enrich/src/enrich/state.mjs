@@ -69,6 +69,9 @@ export function createRunStateBase({
     currentSummarySha256: existingState?.currentSummarySha256 || null,
     candidateMeta: existingState?.candidateMeta || null,
     lastGeneratedSummarySha256: existingState?.lastGeneratedSummarySha256 || null,
+    ...(existingState?.lastGeneratedSectionSha256s
+      ? { lastGeneratedSectionSha256s: existingState.lastGeneratedSectionSha256s }
+      : {}),
     transcriptUtterancesSha256,
     widenedFrom,
     widenedReason,

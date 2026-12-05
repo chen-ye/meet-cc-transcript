@@ -7,6 +7,31 @@ const OWNER_ALLOWED_MODALITIES = new Set(['action', 'proposal', 'decision']);
 const MAX_UNCLEAR_SPAN_WORDS = 8;
 const MAX_UNCLEAR_SPAN_CHARS = 80;
 const NEAR_DUP_TURN_WINDOW = 3;
+const MAX_ANCHOR_UTTERANCES = 3;
+
+const SINGLE_WORD_FILLER_RE =
+  /^(?:i|yeah|yes|yep|no|ok|okay|uh|um|uh-?huh|mm-?hmm|right|sure|well|so|and|but|or|oh|ah|huh)$/i;
+
+const DECISION_DEFERRAL_RE =
+  /\b(?:before deciding|wait and see before deciding|hold off on deciding|hold off deciding|not deciding|let'?s see before deciding|no decision(?:s)?\s+(?:yet|made|reached)|haven'?t decided|not yet decided|pending decision)\b/i;
+
+const EPHEMERAL_TOOL_ENTRY_RE =
+  /\b(?:(?:input|enter|type|put|plug)\s+\d+(?:\.\d+)?\s+into\s+(?:the\s+)?(?:costing|rating|excel|spreadsheet)\s+tool|rate\s+each\s+criterion\b)/i;
+
+const BARE_REJECTION_RE =
+  /\b(?:(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|that option|that one|it)\s*(?:'s|is)\s+out|then not\s+[a-z0-9-]+|rule(?:d)?\s+out|cross(?:ed)?\s+off|scratch that|nix that|won'?t work|doesn'?t work)\b/i;
+
+const ADOPTED_CHOICE_RE =
+  /\b(?:instead|go with|went with|we(?:'ll| will)\s+use|settled on|agreed on|chose|chosen|adopted|decided on|decided to|let'?s\s+(?:do|use|go)|we(?:'ll| will)\s+go)\b/i;
+
+const FIRST_PERSON_COMMITMENT_RE =
+  /\b(?:i(?:'ll| will| can| am going to|'m going to|'d be happy to)|let me|we(?:'ll| will))\b/i;
+
+const AFFIRMATIVE_COMMITMENT_RE =
+  /\b(?:yes|yeah|yep|sure|ok|okay|will do|sounds good|got it|agreed|absolutely|definitely|no problem|alright|all right)\b/i;
+
+const LEADING_NEGATION_RE = /^\s*(?:no(?!\s+problem)|not\b|i can'?t|i won'?t|we can'?t|we won'?t)\b/i;
+const LEADING_REJECTION_RE = /^\s*(?:no(?!\s+problem)|nope|nah|i can'?t|i won'?t|not really)\b/i;
 
 const EMPTY_CONTEXT_RE =
   /^(?:none|n\/a|na|null|nil|unknown|nothing|not applicable|no context|-+|_+)$/i;
@@ -356,6 +381,361 @@ function resolveBackfillSpeakerFromUtterances(validIds, utteranceById, catalog) 
   return sharedSpeaker;
 }
 
+function isSingleWordFillerText(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  const bare = trimmed.replace(/[.!?,;:]+$/g, '').trim();
+  if (!bare) return true;
+  if (SINGLE_WORD_FILLER_RE.test(bare)) return true;
+  return countWords(bare) <= 1;
+}
+
+function filterSingleWordFillerIds(ids, utteranceById) {
+  if (!Array.isArray(ids) || ids.length <= 1) return ids;
+  const substantive = ids.filter((id) => {
+    const utt = utteranceById.get(id);
+    return utt && !isSingleWordFillerText(utt.text);
+  });
+  return substantive.length > 0 ? substantive : ids;
+}
+
+function computeQuoteTokenOverlap(quoteTokens, uttText) {
+  if (quoteTokens.length === 0) return 0;
+  const uttNorm = normalizeForSpanMatch(uttText);
+  if (!uttNorm) return 0;
+  const uttTokens = tokenizeForSimilarity(uttNorm);
+  if (uttTokens.size === 0) return 0;
+  let matched = 0;
+  for (const tok of quoteTokens) {
+    if (uttTokens.has(tok)) matched += 1;
+  }
+  return matched / quoteTokens.length;
+}
+
+function matchesExactQuoteInText(normQuote, quoteTokens, uttText) {
+  const normUtt = normalizeForSpanMatch(uttText);
+  if (!normUtt || !normQuote) return false;
+  if (quoteTokens.length === 1 && normQuote.length < 4) {
+    return tokenizeForSimilarity(normUtt).has(normQuote);
+  }
+  return normUtt.includes(normQuote);
+}
+
+function findExactAdjacentPairIndices(normQuote, quoteTokens, candidatePairs, utterances) {
+  if (quoteTokens.length < 3) return null;
+  for (const [idxA, idxB] of candidatePairs) {
+    const uA = utterances[idxA];
+    const uB = utterances[idxB];
+    if (!uA || !uB) continue;
+    const combined = `${uA.text || ''} ${uB.text || ''}`;
+    if (!matchesExactQuoteInText(normQuote, quoteTokens, combined)) continue;
+    const tokA = tokenizeForSimilarity(normalizeForSpanMatch(uA.text));
+    const tokB = tokenizeForSimilarity(normalizeForSpanMatch(uB.text));
+    const hitsA = quoteTokens.some((t) => tokA.has(t));
+    const hitsB = quoteTokens.some((t) => tokB.has(t));
+    if (hitsA && hitsB) {
+      return [uA.utteranceId, uB.utteranceId];
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministic kujjwal02/meeting-capture-style cascade:
+ * Exact -> Neighbour ±1 -> Fuzzy (>= 0.75 word overlap) -> Moved.
+ * Returns 1..MAX_ANCHOR_UTTERANCES utteranceIds when matched, or null.
+ */
+export function locateEvidenceQuoteUtteranceIds(
+  evidenceQuote,
+  validIds,
+  utterances,
+  utteranceIndexById,
+) {
+  if (typeof evidenceQuote !== 'string' || !evidenceQuote.trim()) return null;
+  const normQuote = normalizeForSpanMatch(evidenceQuote);
+  if (!normQuote) return null;
+  const quoteTokens = [...tokenizeForSimilarity(normQuote)];
+  if (quoteTokens.length === 0) return null;
+
+  const validIndices = (validIds || [])
+    .map((id) => utteranceIndexById.get(id))
+    .filter((idx) => idx !== undefined);
+  const validIndexSet = new Set(validIndices);
+
+  // 1. Exact inside validIds
+  const exactInValid = [];
+  for (const idx of validIndices) {
+    if (matchesExactQuoteInText(normQuote, quoteTokens, utterances[idx]?.text)) {
+      exactInValid.push(utterances[idx].utteranceId);
+    }
+  }
+  if (exactInValid.length > 0) {
+    return exactInValid.slice(0, MAX_ANCHOR_UTTERANCES);
+  }
+  if (validIndices.length >= 2) {
+    const validPairs = [];
+    for (let i = 0; i < validIndices.length - 1; i += 1) {
+      if (validIndices[i + 1] === validIndices[i] + 1) {
+        validPairs.push([validIndices[i], validIndices[i + 1]]);
+      }
+    }
+    const pairHit = findExactAdjacentPairIndices(normQuote, quoteTokens, validPairs, utterances);
+    if (pairHit) return pairHit;
+  }
+
+  // 2. Neighbour ±1 around validIds
+  const neighbourIndices = [];
+  const neighbourSeen = new Set();
+  for (const idx of validIndices) {
+    for (const offset of [-1, 1]) {
+      const candIdx = idx + offset;
+      if (
+        candIdx >= 0 &&
+        candIdx < utterances.length &&
+        !validIndexSet.has(candIdx) &&
+        !neighbourSeen.has(candIdx)
+      ) {
+        neighbourSeen.add(candIdx);
+        neighbourIndices.push(candIdx);
+      }
+    }
+  }
+  const exactInNeighbours = [];
+  for (const idx of neighbourIndices) {
+    if (matchesExactQuoteInText(normQuote, quoteTokens, utterances[idx]?.text)) {
+      exactInNeighbours.push(utterances[idx].utteranceId);
+    }
+  }
+  if (exactInNeighbours.length > 0) {
+    return sortUtteranceIds(exactInNeighbours, utteranceIndexById).slice(0, MAX_ANCHOR_UTTERANCES);
+  }
+  if (validIndices.length > 0) {
+    const bridgePairs = [];
+    for (const idx of validIndices) {
+      if (idx - 1 >= 0) bridgePairs.push([idx - 1, idx]);
+      if (idx + 1 < utterances.length) bridgePairs.push([idx, idx + 1]);
+    }
+    const bridgeHit = findExactAdjacentPairIndices(normQuote, quoteTokens, bridgePairs, utterances);
+    if (bridgeHit) return bridgeHit;
+  }
+
+  // 3. Fuzzy (>= 0.75 word overlap) inside validIds + ±2 window
+  const localIndices = [];
+  const localSeen = new Set();
+  for (const idx of validIndices) {
+    for (const offset of [0, -1, 1, -2, 2]) {
+      const candIdx = idx + offset;
+      if (candIdx >= 0 && candIdx < utterances.length && !localSeen.has(candIdx)) {
+        localSeen.add(candIdx);
+        localIndices.push(candIdx);
+      }
+    }
+  }
+  const fuzzyMatches = [];
+  for (const idx of localIndices) {
+    const score = computeQuoteTokenOverlap(quoteTokens, utterances[idx]?.text);
+    if (score >= 0.75) {
+      fuzzyMatches.push({
+        idx,
+        utteranceId: utterances[idx].utteranceId,
+        score,
+        inValid: validIndexSet.has(idx) ? 1 : 0,
+      });
+    }
+  }
+  if (fuzzyMatches.length > 0) {
+    fuzzyMatches.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.inValid !== a.inValid) return b.inValid - a.inValid;
+      return a.idx - b.idx;
+    });
+    const bestScore = fuzzyMatches[0].score;
+    const picked = fuzzyMatches
+      .filter((m) => m.score >= bestScore - 0.1)
+      .slice(0, MAX_ANCHOR_UTTERANCES)
+      .map((m) => m.utteranceId);
+    return sortUtteranceIds(picked, utteranceIndexById);
+  }
+
+  // 4. Moved (global transcript search when quote is substantive enough)
+  if (quoteTokens.length >= 3 || normQuote.length >= 12) {
+    const midIdx =
+      validIndices.length > 0 ? validIndices[Math.floor(validIndices.length / 2)] : 0;
+
+    let bestMovedExact = null;
+    for (let idx = 0; idx < utterances.length; idx += 1) {
+      if (localSeen.has(idx)) continue;
+      if (matchesExactQuoteInText(normQuote, quoteTokens, utterances[idx]?.text)) {
+        const dist = Math.abs(idx - midIdx);
+        if (!bestMovedExact || dist < bestMovedExact.dist) {
+          bestMovedExact = { idx, dist, utteranceId: utterances[idx].utteranceId };
+        }
+      }
+    }
+    if (bestMovedExact) {
+      return [bestMovedExact.utteranceId];
+    }
+
+    let bestMovedFuzzy = null;
+    for (let idx = 0; idx < utterances.length; idx += 1) {
+      if (localSeen.has(idx)) continue;
+      const score = computeQuoteTokenOverlap(quoteTokens, utterances[idx]?.text);
+      if (score >= 0.75) {
+        const dist = Math.abs(idx - midIdx);
+        if (
+          !bestMovedFuzzy ||
+          score > bestMovedFuzzy.score ||
+          (score === bestMovedFuzzy.score && dist < bestMovedFuzzy.dist)
+        ) {
+          bestMovedFuzzy = { idx, dist, score, utteranceId: utterances[idx].utteranceId };
+        }
+      }
+    }
+    if (bestMovedFuzzy) {
+      return [bestMovedFuzzy.utteranceId];
+    }
+  }
+
+  return null;
+}
+
+function narrowUtteranceIdsByLexicalOverlap(
+  ids,
+  itemText,
+  itemContext,
+  speaker,
+  utteranceById,
+  utteranceIndexById,
+  maxAnchors = MAX_ANCHOR_UTTERANCES,
+) {
+  const nonFiller = filterSingleWordFillerIds(ids, utteranceById);
+  if (nonFiller.length <= maxAnchors) {
+    return sortUtteranceIds(nonFiller, utteranceIndexById);
+  }
+
+  const itemKeywords = extractContentKeywords(`${itemText} ${itemContext || ''}`);
+  const scored = nonFiller.map((id, pos) => {
+    const utt = utteranceById.get(id);
+    const uttText = utt?.text || '';
+    const uttKeywords = extractContentKeywords(uttText);
+    let shared = 0;
+    for (const kw of itemKeywords) {
+      if (uttKeywords.has(kw)) shared += 1;
+    }
+    const overlap = itemKeywords.size > 0 ? shared / itemKeywords.size : 0;
+    const speakerBonus =
+      speaker && utt?.speaker && utt.speaker.toLowerCase() === speaker.toLowerCase() ? 0.05 : 0;
+    const lenBonus = Math.min(0.04, countWords(uttText) * 0.002);
+    return {
+      id,
+      pos,
+      score: shared + overlap + speakerBonus + lenBonus,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.pos - b.pos;
+  });
+
+  return sortUtteranceIds(
+    scored.slice(0, maxAnchors).map((entry) => entry.id),
+    utteranceIndexById,
+  );
+}
+
+function applyDecisionEpistemicGate(modality, text, validIds, utteranceById) {
+  if (modality !== 'decision') return modality;
+  const citedText = validIds.map((id) => utteranceById.get(id)?.text || '').join(' ');
+  if (DECISION_DEFERRAL_RE.test(citedText) || DECISION_DEFERRAL_RE.test(text)) {
+    return 'open_question';
+  }
+  if (EPHEMERAL_TOOL_ENTRY_RE.test(citedText) || EPHEMERAL_TOOL_ENTRY_RE.test(text)) {
+    return 'statement';
+  }
+  if (
+    (BARE_REJECTION_RE.test(citedText) || BARE_REJECTION_RE.test(text)) &&
+    !ADOPTED_CHOICE_RE.test(citedText) &&
+    !ADOPTED_CHOICE_RE.test(text)
+  ) {
+    return 'proposal';
+  }
+  return modality;
+}
+
+function verifyExplicitActionCommitment(
+  owner,
+  validIds,
+  utterances,
+  utteranceIndexById,
+  catalog,
+) {
+  if (!owner) return false;
+  const indices = validIds
+    .map((id) => utteranceIndexById.get(id))
+    .filter((idx) => idx !== undefined);
+  if (indices.length === 0) return false;
+
+  const maxIdx = Math.max(...indices);
+  const checkIndices = new Set(indices);
+  if (maxIdx + 1 < utterances.length) checkIndices.add(maxIdx + 1);
+  if (maxIdx + 2 < utterances.length) checkIndices.add(maxIdx + 2);
+
+  for (const idx of checkIndices) {
+    const utt = utterances[idx];
+    if (!utt) continue;
+    const speaker = resolveVerifiedParticipant(utt.speaker, catalog);
+    if (speaker !== owner) continue;
+    const uText = String(utt.text || '').trim();
+    if (!uText) continue;
+
+    if (
+      (indices.includes(idx) || idx === maxIdx + 1) &&
+      FIRST_PERSON_COMMITMENT_RE.test(uText) &&
+      !LEADING_NEGATION_RE.test(uText)
+    ) {
+      return true;
+    }
+
+    if (AFFIRMATIVE_COMMITMENT_RE.test(uText) && !LEADING_REJECTION_RE.test(uText)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hedgeUnclearGarblesInSections(sections, unclearSpans) {
+  if (!Array.isArray(unclearSpans) || unclearSpans.length === 0) return;
+  const hedgeTargets = unclearSpans.filter((span) => {
+    const raw = typeof span?.raw === 'string' ? span.raw.trim() : '';
+    if (!raw || countWords(raw) < 2) return false;
+    // Preserve uppercase technical acronyms/identifiers (e.g. "ZQX module") while hedging lowercase garbles (e.g. "raising the couch")
+    if (/[A-Z]{2,}/.test(raw)) return false;
+    return true;
+  });
+  if (hedgeTargets.length === 0) return;
+
+  for (const sec of sections) {
+    for (const item of sec.items || []) {
+      const itemIds = new Set(item.utteranceIds || []);
+      for (const span of hedgeTargets) {
+        if (!itemIds.has(span.utteranceId)) continue;
+        if (/\b(?:unclear|garbled|uncertain|unverified)\b/i.test(item.text)) continue;
+        const rawEscaped = escapeRegExp(span.raw);
+        const unquotedRe = new RegExp(`(?<!["'“])\\b(${rawEscaped})\\b(?!["'”])`, 'i');
+        if (unquotedRe.test(item.text)) {
+          item.text = item.text.replace(unquotedRe, '"$1" (unclear ASR)');
+        }
+      }
+    }
+  }
+}
+
 /**
  * Pure-JS grounding verifier:
  * - Validates every utteranceIds reference against u001..uNNN (drops invalid IDs; drops items with 0 valid citations)
@@ -432,7 +812,7 @@ export function verifyMinutes({
 
     for (const rawItem of rawSection.items || []) {
       if (!rawItem || typeof rawItem !== 'object') continue;
-      const modality = VALID_MODALITIES.has(rawItem.modality) ? rawItem.modality : 'statement';
+      let modality = VALID_MODALITIES.has(rawItem.modality) ? rawItem.modality : 'statement';
       if (chatterMode === 'omit' && modality === 'aside') {
         continue;
       }
@@ -450,6 +830,17 @@ export function verifyMinutes({
       );
       if (validIds.length === 0) {
         continue;
+      }
+
+      // Quote-grounded anchor cascade (Exact -> Neighbour ±1 -> Fuzzy >= 0.75 -> Moved)
+      const quoteMatchedIds = locateEvidenceQuoteUtteranceIds(
+        rawItem.evidenceQuote,
+        validIds,
+        utterances,
+        utteranceIndexById,
+      );
+      if (quoteMatchedIds && quoteMatchedIds.length > 0) {
+        validIds = quoteMatchedIds;
       }
 
       // Greeting / backchannel citation sanity check: if item has >= 8 words (non-aside) and
@@ -495,16 +886,18 @@ export function verifyMinutes({
       }
 
       // Stitched-turn sibling recovery: append sibling IDs from the same multi-ID turn
-      // when they share keyword overlap with the extracted item.
-      if (stitchedSiblingsById.size > 0) {
+      // when they share keyword overlap with the extracted item (up to MAX_ANCHOR_UTTERANCES).
+      if (stitchedSiblingsById.size > 0 && validIds.length < MAX_ANCHOR_UTTERANCES) {
         const itemKeywords = extractContentKeywords(`${text} ${rawItem.context || ''}`);
         if (itemKeywords.size > 0) {
           const augmentedIds = [...validIds];
           const seenIds = new Set(validIds);
           for (const id of validIds) {
+            if (augmentedIds.length >= MAX_ANCHOR_UTTERANCES) break;
             const siblings = stitchedSiblingsById.get(id);
             if (!siblings) continue;
             for (const siblingId of siblings) {
+              if (augmentedIds.length >= MAX_ANCHOR_UTTERANCES) break;
               if (seenIds.has(siblingId)) continue;
               const siblingText = utteranceById.get(siblingId)?.text || '';
               const sibKeywords = extractContentKeywords(siblingText);
@@ -532,9 +925,26 @@ export function verifyMinutes({
         rawItem.speaker === undefined ||
         (typeof rawItem.speaker === 'string' && !rawItem.speaker.trim());
       let speaker = resolveVerifiedParticipant(rawItem.speaker, catalog);
+
+      // Filter single-word filler turns and narrow bloated spans to 1-3 anchor utterances
+      validIds = narrowUtteranceIdsByLexicalOverlap(
+        validIds,
+        text,
+        rawItem.context,
+        speaker,
+        utteranceById,
+        utteranceIndexById,
+      );
+
       if (!speaker && rawSpeakerIsEmpty) {
         speaker = resolveBackfillSpeakerFromUtterances(validIds, utteranceById, catalog);
       }
+
+      modality = applyDecisionEpistemicGate(modality, text, validIds, utteranceById);
+      if (chatterMode === 'omit' && modality === 'aside') {
+        continue;
+      }
+
       const owner = OWNER_ALLOWED_MODALITIES.has(modality)
         ? resolveVerifiedParticipant(rawItem.owner, catalog)
         : null;
@@ -543,8 +953,15 @@ export function verifyMinutes({
         typeof rawItem.dueText === 'string' && rawItem.dueText.trim()
           ? rawItem.dueText.trim()
           : null;
-      const explicitCommitment =
+      let explicitCommitment =
         typeof rawItem.explicitCommitment === 'boolean' ? rawItem.explicitCommitment : null;
+      if (modality === 'action' && explicitCommitment === true) {
+        if (!verifyExplicitActionCommitment(owner, validIds, utterances, utteranceIndexById, catalog)) {
+          explicitCommitment = false;
+        }
+      } else if (!OWNER_ALLOWED_MODALITIES.has(modality)) {
+        explicitCommitment = null;
+      }
 
       const textKey = normalizeTextKey(text);
       const itemTokens = tokenizeForSimilarity(text);
@@ -560,8 +977,16 @@ export function verifyMinutes({
           (existing.textKey === textKey || tokenJaccard(existing.tokens, itemTokens) >= 0.72),
       );
       if (duplicate) {
-        duplicate.item.utteranceIds = sortUtteranceIds(
+        const mergedIds = sortUtteranceIds(
           uniqueStrings([...duplicate.item.utteranceIds, ...validIds]),
+          utteranceIndexById,
+        );
+        duplicate.item.utteranceIds = narrowUtteranceIdsByLexicalOverlap(
+          mergedIds,
+          duplicate.item.text,
+          duplicate.item.context,
+          duplicate.item.speaker || speaker,
+          utteranceById,
           utteranceIndexById,
         );
         if (!duplicate.item.speaker && speaker) duplicate.item.speaker = speaker;
@@ -636,6 +1061,8 @@ export function verifyMinutes({
       candidates: uniqueStrings(Array.isArray(span.candidates) ? span.candidates : []),
     });
   }
+
+  hedgeUnclearGarblesInSections(sections, unclearSpans);
 
   return MinutesV1Schema.parse({
     schemaVersion: 'minutes.v1',

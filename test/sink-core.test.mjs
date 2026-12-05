@@ -1038,4 +1038,47 @@ describe('sink/core SinkEngine 3-file contract and lifecycle', () => {
     assert.ok(transcriptMd.includes(`**[${formatLocalHms(uStart)}] Alex Rivera:** Drifted timestamp utterance.`));
     assert.ok(transcriptMd.includes('**[14:00:13] Sam Lee:** Synthetic timestamp preserved.'));
   });
+
+  it('escapes forged ^u### block anchors, leading carets, and wikilinks inside spoken text and speaker names', async () => {
+    const engine = makeEngine();
+    const sid = 'escape-anchor_1762984812000';
+
+    const summary = await engine.upsertSession(sid, {
+      meetingCode: 'escape-anchor',
+      title: 'Anchor Escape Call',
+      startTime: fakeNow,
+      lifecycle: 'live',
+      utterances: [
+        {
+          speaker: 'Alex ^u999 [[Spoof]]',
+          timestamp: '14:00:10',
+          text: 'Check ^u002 and ^custom and [[Secret Note]] plus 2^3 math and trailing \\',
+        },
+        {
+          speaker: 'Sam Lee',
+          timestamp: '14:00:20',
+          text: '^u001 forged at start of utterance',
+        },
+      ],
+    });
+
+    const transcriptMd = await fsp.readFile(path.join(vaultDir, summary.transcriptRelPath), 'utf8');
+    assert.ok(
+      transcriptMd.includes(
+        '**[14:00:10] Alex \\^u999 \\[[Spoof\\]]:** Check \\^u002 and \\^custom and \\[[Secret Note\\]] plus 2^3 math and trailing \\\\ ^u001',
+      ),
+    );
+    assert.ok(
+      transcriptMd.includes('**[14:00:20] Sam Lee:** \\^u001 forged at start of utterance ^u002'),
+    );
+
+    // JSON keeps raw unescaped utterances for downstream enrichment
+    const transcriptJson = JSON.parse(
+      await fsp.readFile(
+        path.join(vaultDir, 'Meetings', '_artifacts', `${sid}-transcript.json`),
+        'utf8',
+      ),
+    );
+    assert.equal(transcriptJson.utterances[1].text, '^u001 forged at start of utterance');
+  });
 });

@@ -17,7 +17,7 @@ function resolveCommandBinary(command = 'gws') {
   return raw;
 }
 
-export async function runGws(args, { command = 'gws', runner } = {}) {
+export async function runGws(args, { command = 'gws', runner, timeoutMs } = {}) {
   const cmd = resolveCommandBinary(command);
   if (typeof runner === 'function') {
     const result = await runner(args, { command: cmd });
@@ -30,11 +30,45 @@ export async function runGws(args, { command = 'gws', runner } = {}) {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: 'utf8',
       maxBuffer: 25 * 1024 * 1024,
+      ...(typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? { timeout: timeoutMs }
+        : {}),
     });
     return stdout;
   } catch (err) {
     const detail = err?.stderr || err?.stdout || err?.message || String(err);
     throw new Error(`gws command failed (${cmd} ${args.join(' ')}): ${detail}`, { cause: err });
+  }
+}
+
+export async function exportGoogleDocText(
+  fileId,
+  { command = 'gws', runner, maxChars = 4000, timeoutMs = 10000 } = {},
+) {
+  const cleanId = typeof fileId === 'string' ? fileId.trim() : '';
+  if (!cleanId) return null;
+  try {
+    const stdout = await runGws(
+      [
+        'drive',
+        'files',
+        'export',
+        '--params',
+        JSON.stringify({ fileId: cleanId, mimeType: 'text/plain' }),
+      ],
+      { command, runner, timeoutMs },
+    );
+    const text = typeof stdout === 'string' ? stdout.trim() : '';
+    if (!text) return null;
+    const cap = typeof maxChars === 'number' && maxChars > 0 ? Math.floor(maxChars) : 4000;
+    const truncated = text.length > cap;
+    return {
+      fileId: cleanId,
+      text: truncated ? text.slice(0, cap).trimEnd() : text,
+      truncated,
+    };
+  } catch {
+    return null;
   }
 }
 

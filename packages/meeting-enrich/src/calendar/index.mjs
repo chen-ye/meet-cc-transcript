@@ -7,8 +7,10 @@ import { DEFAULT_ENRICH_CONFIG, expandHomePath, loadEnrichConfig } from '../conf
 import { CalendarV1Schema } from '../schemas/calendar.mjs';
 import { fetchEventsForWindow, loadEventsFromFile } from './gws.mjs';
 import {
+  cleanMeetingTitle,
   isUntitledSession,
   matchSessionToGcalEvent,
+  parseEventTimeRange,
   toCalendarV1Payload,
 } from './match.mjs';
 
@@ -16,6 +18,12 @@ export * from './match.mjs';
 export * from './gws.mjs';
 
 const DAY_MS = 86_400_000;
+
+const RELATED_CALENDAR_STOPWORDS = new Set([
+  'HTTPS', 'HTTP', 'URL', 'UTC', 'GMT', 'PST', 'PDT', 'EST', 'EDT',
+  'CST', 'CDT', 'MST', 'MDT', 'AM', 'PM', 'ID', 'PIN', 'TEL',
+  'US', 'UK', 'EU', 'OK', 'FYI', 'RSVP', 'RE', 'FW',
+]);
 
 export async function writeJsonAtomic(filePath, data) {
   const absPath = path.resolve(filePath);
@@ -228,9 +236,11 @@ export async function matchMeetingCalendar({
   calendarIds = [],
   primaryOnly = false,
   pageLimit = 20,
+  padDays = 2,
   gwsCommand = 'gws',
   configCalendarId = '',
   runner,
+  onEventsFetched,
   onWarning,
 } = {}) {
   const resolvedCode = String(meetingCode || transcript?.meetingCode || '').trim();
@@ -253,6 +263,7 @@ export async function matchMeetingCalendar({
   } else {
     const { timeMinIso, timeMaxIso } = computeWindowIso(
       resolvedStartTime !== null ? [resolvedStartTime] : [],
+      { padDays },
     );
     const effectiveCalendarIds = resolveCalendarIdsFromConfig(
       calendarIds,
@@ -272,6 +283,10 @@ export async function matchMeetingCalendar({
     candidateEvents = fetched.events;
   }
 
+  if (typeof onEventsFetched === 'function') {
+    onEventsFetched(candidateEvents);
+  }
+
   const rawMatch = matchSessionToGcalEvent(
     {
       meetingCode: resolvedCode,
@@ -281,6 +296,220 @@ export async function matchMeetingCalendar({
   );
 
   return CalendarV1Schema.parse(toCalendarV1Payload(rawMatch));
+}
+
+export function extractRelatedCalendarTerms(
+  currentCalendar,
+  events,
+  { windowDays = 14 } = {},
+) {
+  if (
+    !currentCalendar ||
+    !currentCalendar.matched ||
+    !Array.isArray(events) ||
+    events.length === 0 ||
+    typeof currentCalendar.startTime !== 'number' ||
+    !Number.isFinite(currentCalendar.startTime)
+  ) {
+    return { siblingEvents: [], relatedCalendarTerms: [] };
+  }
+
+  const effectiveDays =
+    typeof windowDays === 'number' && Number.isFinite(windowDays) && windowDays > 0
+      ? windowDays
+      : 14;
+  const windowMs = effectiveDays * DAY_MS;
+
+  const targetEmails = new Set();
+  const targetNames = new Set();
+  for (const att of currentCalendar.attendees || []) {
+    if (!att || att.self) continue;
+    if (typeof att.email === 'string' && att.email.trim()) {
+      targetEmails.add(att.email.trim().toLowerCase());
+    }
+    if (typeof att.name === 'string' && att.name.trim()) {
+      targetNames.add(att.name.trim().toLowerCase());
+    }
+  }
+  if (currentCalendar.organizer) {
+    const orgEmail = currentCalendar.organizer.email?.trim().toLowerCase() || '';
+    const orgName = currentCalendar.organizer.name?.trim().toLowerCase() || '';
+    const orgIsSelf = (currentCalendar.attendees || []).some(
+      (a) => a?.self && ((orgEmail && a.email?.toLowerCase() === orgEmail) || (orgName && a.name?.toLowerCase() === orgName)),
+    );
+    if (!orgIsSelf) {
+      if (orgEmail) targetEmails.add(orgEmail);
+      if (orgName) targetNames.add(orgName);
+    }
+  }
+
+  const currentRecId =
+    typeof currentCalendar.recurringEventId === 'string' && currentCalendar.recurringEventId.trim()
+      ? currentCalendar.recurringEventId.trim()
+      : '';
+
+  const siblingEvents = [];
+  const termMap = new Map();
+  const addTerm = (term) => {
+    if (!term || typeof term.canonical !== 'string' || !term.canonical.trim()) return;
+    const key = term.canonical.trim().toLowerCase();
+    if (!termMap.has(key)) {
+      termMap.set(key, {
+        canonical: term.canonical.trim(),
+        abbreviation: term.abbreviation || null,
+        definition: term.definition || null,
+        aliases: Array.isArray(term.aliases) ? [...term.aliases] : [],
+        sourceTier: 'session-implicit',
+        entityType: term.entityType || 'term',
+      });
+    }
+  };
+
+  const tokenRe =
+    /\b([A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,9}|[a-z][A-Z][A-Za-z0-9]{1,20}|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]{0,20})\b/g;
+
+  for (const ev of events) {
+    if (!ev || ev.status === 'cancelled') continue;
+    if (currentCalendar.eventId && ev.id === currentCalendar.eventId) continue;
+
+    const range = parseEventTimeRange(ev);
+    if (!range) continue;
+    if (Math.abs(range.startMs - currentCalendar.startTime) > windowMs) continue;
+
+    const evRecId = typeof ev.recurringEventId === 'string' ? ev.recurringEventId.trim() : '';
+    const sameSeries = Boolean(currentRecId && evRecId && currentRecId === evRecId);
+
+    const evAttendees = Array.isArray(ev.attendees) ? ev.attendees : [];
+    const sharesAttendee = evAttendees.some((att) => {
+      if (!att || att.self) return false;
+      const email = typeof att.email === 'string' ? att.email.trim().toLowerCase() : '';
+      const name =
+        typeof att.displayName === 'string'
+          ? att.displayName.trim().toLowerCase()
+          : typeof att.name === 'string'
+            ? att.name.trim().toLowerCase()
+            : '';
+      return (email && targetEmails.has(email)) || (name && targetNames.has(name));
+    });
+
+    if (!sameSeries && !sharesAttendee) continue;
+
+    const cleanedTitle = cleanMeetingTitle(typeof ev.summary === 'string' ? ev.summary : '');
+    siblingEvents.push({
+      eventId: typeof ev.id === 'string' ? ev.id : null,
+      title: cleanedTitle || null,
+      startTime: range.startMs,
+      sameSeries,
+    });
+
+    const eventLabel = cleanedTitle ? `related calendar event "${cleanedTitle}"` : 'related calendar event';
+
+    if (ev.organizer && typeof ev.organizer === 'object') {
+      const orgName =
+        typeof ev.organizer.displayName === 'string' && ev.organizer.displayName.trim()
+          ? ev.organizer.displayName.trim()
+          : typeof ev.organizer.name === 'string' && ev.organizer.name.trim()
+            ? ev.organizer.name.trim()
+            : '';
+      if (orgName) {
+        addTerm({
+          canonical: orgName,
+          definition: `Organizer in ${eventLabel}`,
+          entityType: 'person',
+        });
+      }
+    }
+
+    for (const att of evAttendees) {
+      if (!att) continue;
+      const attName =
+        typeof att.displayName === 'string' && att.displayName.trim()
+          ? att.displayName.trim()
+          : typeof att.name === 'string' && att.name.trim()
+            ? att.name.trim()
+            : '';
+      if (attName) {
+        addTerm({
+          canonical: attName,
+          definition: `Attendee in ${eventLabel}`,
+          entityType: 'person',
+        });
+      }
+    }
+
+    for (const blob of [cleanedTitle, ev.description]) {
+      if (typeof blob !== 'string' || !blob.trim()) continue;
+      const stripped = blob.replace(/https?:\/\/\S+/gi, ' ');
+      tokenRe.lastIndex = 0;
+      let m;
+      while ((m = tokenRe.exec(stripped)) !== null) {
+        const tok = m[1];
+        if (RELATED_CALENDAR_STOPWORDS.has(tok.toUpperCase())) continue;
+        addTerm({
+          canonical: tok,
+          abbreviation: /^[A-Z0-9-]{2,10}$/.test(tok) ? tok : null,
+          definition: `Term from ${eventLabel}`,
+          entityType: 'term',
+        });
+      }
+    }
+  }
+
+  return {
+    siblingEvents,
+    relatedCalendarTerms: Array.from(termMap.values()),
+  };
+}
+
+export async function fetchRelatedCalendarTerms({
+  calendar,
+  events = null,
+  eventsFile = '',
+  windowDays = 14,
+  calendarIds = [],
+  primaryOnly = false,
+  pageLimit = 20,
+  gwsCommand = 'gws',
+  configCalendarId = '',
+  runner,
+  onWarning,
+} = {}) {
+  if (!calendar || !calendar.matched || !Number.isFinite(calendar.startTime)) {
+    return { siblingEvents: [], relatedCalendarTerms: [] };
+  }
+
+  let candidateEvents = null;
+  try {
+    if (Array.isArray(events)) {
+      candidateEvents = events;
+    } else if (eventsFile) {
+      candidateEvents = await loadEventsFromFile(eventsFile);
+    } else {
+      const { timeMinIso, timeMaxIso } = computeWindowIso([calendar.startTime], {
+        padDays: windowDays,
+      });
+      const effectiveCalendarIds = resolveCalendarIdsFromConfig(
+        calendarIds,
+        primaryOnly,
+        configCalendarId,
+      );
+      const fetched = await fetchEventsForWindow({
+        timeMinIso,
+        timeMaxIso,
+        calendarIds: effectiveCalendarIds,
+        primaryOnly,
+        pageLimit,
+        command: gwsCommand,
+        runner,
+        onWarning,
+      });
+      candidateEvents = fetched.events;
+    }
+  } catch {
+    return { siblingEvents: [], relatedCalendarTerms: [] };
+  }
+
+  return extractRelatedCalendarTerms(calendar, candidateEvents, { windowDays });
 }
 
 export async function backfillSinkCalendarTitles({

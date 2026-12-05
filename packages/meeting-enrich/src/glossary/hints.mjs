@@ -134,12 +134,42 @@ function isNearIdentityGlossaryMatch(span, canonical) {
   return false;
 }
 
+const GENERIC_DEFINITION_PREFIX_RE =
+  /^(?:term from calendar event metadata|meeting organizer|meeting attendee|vault note|workspace (?:repo|repository|package|module|project|term)|git (?:branch|commit) term|from matched note|from attached document|from related calendar event)\b/i;
+
+function hasSubstantiveNonGenericDefinition(match, span, canonical) {
+  const def = typeof match?.definition === 'string' ? match.definition.trim() : '';
+  if (!def) return false;
+  if (GENERIC_DEFINITION_PREFIX_RE.test(def)) return false;
+
+  const stopTokens = new Set([
+    ...String(canonical || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean),
+    ...String(span || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean),
+    normalizeAlnumLower(canonical),
+    normalizeAlnumLower(span),
+  ]);
+
+  const defWords = def
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  const nonEchoWords = defWords.filter((w) => !stopTokens.has(w));
+  const nonEchoJoined = nonEchoWords.join(' ');
+  return nonEchoWords.length >= 2 && nonEchoJoined.length >= 10;
+}
+
 /**
  * Filter glossary.v1 matches for prompt injection (both Stage 1 chunk prompts and
- * Stage 2 summary prompts), suppressing exact and near-identity matches
- * (`"remote" -> Remote`, `"subsystem" -> Sub-system`), common/numeric spans,
- * geo/common 2-letter matches (`US -> United States`), and non-polysemous
- * 2-letter exact matches (`FP -> Flight Phase`).
+ * Stage 2 summary prompts), suppressing near-identity matches without a substantive
+ * non-generic definition (`"remote" -> Remote`, `"subsystem" -> Sub-system`),
+ * common/numeric spans, geo/common 2-letter matches (`US -> United States`), and
+ * non-polysemous 2-letter exact matches (`FP -> Flight Phase`).
  */
 export function filterSafeGlossaryMatches(matches) {
   if (!Array.isArray(matches) || matches.length === 0) return [];
@@ -149,7 +179,10 @@ export function filterSafeGlossaryMatches(matches) {
     const span = m.matchedSpan.trim();
     const canonical = m.canonical.trim();
     if (!span || !canonical) return false;
-    if (isNearIdentityGlossaryMatch(span, canonical)) {
+    if (
+      isNearIdentityGlossaryMatch(span, canonical) &&
+      !hasSubstantiveNonGenericDefinition(m, span, canonical)
+    ) {
       return false;
     }
     if (isGeoOrCommonTwoLetterExactMatch(m, span, canonical)) {

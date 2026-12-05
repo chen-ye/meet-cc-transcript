@@ -292,6 +292,17 @@ function normalizeUtterance(u) {
   return normalized;
 }
 
+function escapeTranscriptMarkdownText(raw) {
+  return String(raw || '')
+    .replace(/\s*\r?\n+\s*/g, ' ')
+    .trim()
+    .replace(/(^|\s)\^([A-Za-z0-9_-]+)/g, '$1\\^$2')
+    .replace(/(^|\s)\^(?=\s|$)/g, '$1\\^')
+    .replace(/\[\[/g, '\\[[')
+    .replace(/\]\]/g, '\\]]')
+    .replace(/\\+$/, (m) => (m.length % 2 === 1 ? `${m}\\` : m));
+}
+
 function renderTranscriptMarkdown({
   sessionId,
   meetingCode,
@@ -337,11 +348,9 @@ function renderTranscriptMarkdown({
     for (let i = 0; i < utterances.length; i += 1) {
       const u = utterances[i];
       const ts = u.timestamp || (typeof u.startMs === 'number' ? formatLocalHms(u.startMs) : '00:00:00');
-      const sp = u.speaker || 'Speaker';
+      const sp = escapeTranscriptMarkdownText(u.speaker || 'Speaker') || 'Speaker';
       const utteranceId = `u${String(i + 1).padStart(3, '0')}`;
-      const text = String(u.text || '')
-        .replace(/\s*\r?\n+\s*/g, ' ')
-        .trim();
+      const text = escapeTranscriptMarkdownText(u.text || '');
       lines.push(`**[${ts}] ${sp}:** ${text} ^${utteranceId}`);
       if (i < utterances.length - 1) {
         lines.push('');

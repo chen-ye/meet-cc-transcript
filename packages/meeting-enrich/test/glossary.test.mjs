@@ -199,6 +199,9 @@ test('pluggable loaders parse XML, JSON, TSV, command stdout, and calendar.v1 te
       { name: 'Jordan Lee', email: 'jordan@example.com', responseStatus: 'accepted', self: false },
     ],
     description: 'Discuss SDK integration and https://example.com/meeting/abc-defg-hij',
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: ['https://example.com/meeting/abc-defg-hij'],
   });
   const calCanonicals = calTerms.map((t) => t.canonical);
@@ -459,6 +462,9 @@ test('meeting-glossary CLI supports --help, learn, list, match (file & stdin), a
         organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
         attendees: [],
         description: null,
+        htmlLink: null,
+        location: null,
+        attachments: [],
         links: [],
       }),
       'utf8',
@@ -839,6 +845,9 @@ test('static dictionary cache splits from per-meeting calendar terms and hits ba
       organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
       attendees: [{ name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false }],
       description: null,
+      htmlLink: null,
+      location: null,
+      attachments: [],
       links: [],
     };
     const calendar2 = {
@@ -853,6 +862,9 @@ test('static dictionary cache splits from per-meeting calendar terms and hits ba
       organizer: { name: 'Morgan Chen', email: 'morgan@example.com' },
       attendees: [{ name: 'Jordan Lee', email: 'jordan@example.com', responseStatus: 'accepted', self: false }],
       description: null,
+      htmlLink: null,
+      location: null,
+      attachments: [],
       links: [],
     };
 
@@ -1485,4 +1497,816 @@ test('Iteration 6A: formatSafeGlossaryHintLines annotates single-meaning short e
   assert.equal(sdkLine, '- "ess dee kay" -> **Software Development Kit** (SDK)');
   assert.ok(ciLine && ciLine.includes('**Continuous Integration** | **Configuration Item**'));
   assert.equal(hintLines.some((line) => line.includes('Sub-system')), false);
+});
+
+test('Wave 7A: implicit vault/workspace/doc loaders, IDF & standard-English anti-poisoning ("dolt" vs "Dolt"), PanPhon >=0.95 bar, explicit budget priority, and hint retention', async () => {
+  const {
+    extractDocumentTerms,
+    extractVaultImplicitContext,
+    extractWorkspaceTerms,
+  } = await import('../src/glossary/index.mjs');
+
+  await withTempDir(async (dir) => {
+    const vaultDir = path.join(dir, 'vault');
+    const meetingsDir = path.join(vaultDir, 'Meetings');
+    const projectsDir = path.join(vaultDir, 'Projects');
+    const artifactsDir = path.join(meetingsDir, '_artifacts');
+    await fsp.mkdir(meetingsDir, { recursive: true });
+    await fsp.mkdir(projectsDir, { recursive: true });
+    await fsp.mkdir(artifactsDir, { recursive: true });
+
+    // Create 6 notes where "BoilerplateHeader" appears in 3/6 notes (50% > 18% IDF cutoff -> dropped!)
+    await fsp.writeFile(
+      path.join(projectsDir, 'Dolt.md'),
+      [
+        '---',
+        'aliases: [DoltDB]',
+        'tags: [sql, storage]',
+        'project: Dolt',
+        '---',
+        '# Dolt',
+        'Git-for-data SQL database used for branching table state across environments.',
+        '',
+        '## BoilerplateHeader',
+        'See [[AtlasDB]] for distributed queries.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await fsp.writeFile(
+      path.join(meetingsDir, '2026-11-08 1700 Weekly Sync.md'),
+      [
+        '---',
+        'recurring_event_id: rec_series_7a',
+        'attendees: [Alex Rivera, Sam Lee]',
+        '---',
+        '# Weekly Sync',
+        '## BoilerplateHeader',
+        'Reviewed Dolt branching and PROJ-412 schema rollout with K-Vault.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    for (let i = 1; i <= 4; i += 1) {
+      await fsp.writeFile(
+        path.join(meetingsDir, `2026-10-0${i} 1000 Other Note ${i}.md`),
+        [
+          `# Other Note ${i}`,
+          ...(i === 1 ? ['## BoilerplateHeader'] : []),
+          `Routine check-in ${i} with no overlap.`,
+        ].join('\n'),
+        'utf8',
+      );
+    }
+
+    // Current note should be excluded when excludePaths is passed
+    const currentNotePath = path.join(meetingsDir, '2026-11-15 1700 Current Sync.md');
+    await fsp.writeFile(currentNotePath, '# Current SecretHeadingOnlyInCurrent\nShould be excluded.', 'utf8');
+
+    const cal = {
+      schemaVersion: 'calendar.v1',
+      matched: true,
+      matchType: 'time-window',
+      eventId: 'evt-cur',
+      recurringEventId: 'rec_series_7a',
+      title: 'Weekly Sync',
+      startTime: Date.parse('2026-11-15T17:00:00Z'),
+      endTime: Date.parse('2026-11-15T18:00:00Z'),
+      organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+      attendees: [{ name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false }],
+      description: null,
+      htmlLink: null,
+      location: null,
+      attachments: [],
+      links: [],
+    };
+
+    const vaultCtx = await extractVaultImplicitContext({
+      vaultDir,
+      excludePaths: [currentNotePath, artifactsDir],
+      calendar: cal,
+      transcript: { utterances: [{ text: 'We should check Dolt branching and AtlasDB queries.' }] },
+      maxMatchedNotes: 2,
+    });
+
+    assert.equal(vaultCtx.totalNotes, 6);
+    assert.ok(vaultCtx.matchedNotes.some((n) => n.relPath.includes('2026-11-08 1700 Weekly Sync.md')));
+    assert.ok(vaultCtx.matchedNotes.some((n) => n.relPath.includes('Dolt.md')));
+
+    const allVaultCanonicals = new Set([
+      ...vaultCtx.broadTerms.map((t) => t.canonical),
+      ...vaultCtx.sessionTerms.map((t) => t.canonical),
+    ]);
+    assert.ok(allVaultCanonicals.has('Dolt'));
+    assert.ok(allVaultCanonicals.has('DoltDB'));
+    assert.ok(allVaultCanonicals.has('AtlasDB'));
+    assert.ok(allVaultCanonicals.has('K-Vault'));
+    assert.equal(allVaultCanonicals.has('BoilerplateHeader'), false, 'IDF filter must drop >18% boilerplate');
+    assert.equal(allVaultCanonicals.has('SecretHeadingOnlyInCurrent'), false);
+
+    // Workspace roots: package.json, Cargo.toml, pyproject.toml, go.mod, README.md, GLOSSARY.md
+    const wsRoot = path.join(dir, 'workspace');
+    const repoA = path.join(wsRoot, 'atlas-db');
+    const repoB = path.join(wsRoot, 'rust-worker');
+    const repoC = path.join(wsRoot, 'py-ingest');
+    const repoD = path.join(wsRoot, 'go-router');
+    await fsp.mkdir(repoA, { recursive: true });
+    await fsp.mkdir(repoB, { recursive: true });
+    await fsp.mkdir(repoC, { recursive: true });
+    await fsp.mkdir(repoD, { recursive: true });
+
+    await fsp.writeFile(
+      path.join(repoA, 'package.json'),
+      JSON.stringify({ name: '@example/atlas-db', description: 'Distributed SQL storage engine' }),
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(repoA, 'README.md'),
+      '# AtlasDB\n## Raft Consensus\n## Snapshot Compaction\n## Usage\n',
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(repoA, 'GLOSSARY.md'),
+      '- **WalSegment**: Write-ahead log segment rotated per epoch\n',
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(repoB, 'Cargo.toml'),
+      '[package]\nname = "chrono-spool"\ndescription = "Lock-free spooler"\n',
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(repoC, 'pyproject.toml'),
+      '[project]\nname = "telemetry-bridge"\ndescription = "Parquet ingestion pipeline"\n',
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(repoD, 'go.mod'),
+      'module github.com/example/edge-proxy/v2\n',
+      'utf8',
+    );
+
+    const wsTerms = await extractWorkspaceTerms([wsRoot]);
+    const wsNames = new Set(wsTerms.map((t) => t.canonical));
+    assert.ok(wsNames.has('atlas-db'));
+    assert.ok(wsNames.has('Raft Consensus'));
+    assert.ok(wsNames.has('WalSegment'));
+    assert.ok(wsNames.has('chrono-spool'));
+    assert.ok(wsNames.has('telemetry-bridge'));
+    assert.ok(wsNames.has('edge-proxy'));
+    assert.equal(wsNames.has('Usage'), false);
+
+    // Attached Google Doc term extraction
+    const docTerms = extractDocumentTerms(
+      '# Migration Plan\n- **QuorumSync**: Two-phase schema sync across clusters.\nCoordinate PROJ-412.',
+      { title: 'AtlasDB Migration Doc' },
+    );
+    assert.ok(docTerms.some((t) => t.canonical === 'QuorumSync' && t.sourceTier === 'session-implicit'));
+    assert.ok(docTerms.some((t) => t.canonical === 'PROJ-412'));
+
+    // Full glossary index with explicit + implicit vault + workspace + anti-poisoning
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'ExplicitCore', definition: 'Explicit dictionary core service' },
+          ],
+        },
+      ],
+      vaultDir,
+      excludeNotePaths: [currentNotePath, artifactsDir],
+      workspaceRoots: [wsRoot],
+      calendar: cal,
+      cacheDir: path.join(dir, 'cache'),
+      confusionPairsPath: path.join(dir, 'pairs.json'),
+    });
+
+    // 1. Lowercase standard English word "dolt" must NOT match implicit "Dolt", while capitalized "Dolt" DOES match
+    const doltLowerRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Do not be a dolt about the schema.' }] },
+      idx,
+    );
+    assert.equal(
+      doltLowerRes.matches.some((m) => m.canonical === 'Dolt'),
+      false,
+      `Lowercase "dolt" must not poison implicit Dolt: ${JSON.stringify(doltLowerRes.matches)}`,
+    );
+
+    const doltCapRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'I am not a dolt, we migrated the table to Dolt and QuorumSync.' }] },
+      idx,
+    );
+    // Test Dolt in utterance
+    const doltMatch = doltCapRes.matches.find((m) => m.canonical === 'Dolt');
+    assert.ok(doltMatch, 'Capitalized "Dolt" must match implicit Dolt');
+    assert.equal(doltMatch.matchedSpan, 'Dolt');
+
+    // 2. hints.mjs retains near-identity "dolt" -> Dolt ONLY when backed by non-generic definition,
+    //    while generic "remote" -> Remote stays suppressed
+    const hintSafe = filterSafeGlossaryMatches([
+      {
+        canonical: 'Dolt',
+        abbreviation: null,
+        definition: 'Git-for-data SQL database used for branching table state across environments.',
+        matchedSpan: 'dolt',
+        utteranceIds: ['u001'],
+        score: 1.0,
+        matchSource: 'exact',
+      },
+      {
+        canonical: 'Remote',
+        abbreviation: 'Remote',
+        definition: 'Remote host',
+        matchedSpan: 'remote',
+        utteranceIds: ['u001'],
+        score: 1.0,
+        matchSource: 'exact',
+      },
+      {
+        canonical: 'Remote',
+        abbreviation: null,
+        definition: 'Term from calendar event metadata',
+        matchedSpan: 'remote',
+        utteranceIds: ['u001'],
+        score: 1.0,
+        matchSource: 'exact',
+      },
+    ]);
+    assert.equal(hintSafe.length, 1);
+    assert.equal(hintSafe[0].canonical, 'Dolt');
+    const doltLines = formatSafeGlossaryHintLines({ matches: hintSafe });
+    assert.match(doltLines[0], /Git-for-data SQL database/);
+
+    // 3. Broad-implicit requires higher PanPhon bar (>= 0.95) and explicit terms win the 40-match budget
+    const broadFloodVault = path.join(dir, 'flood-vault');
+    await fsp.mkdir(broadFloodVault, { recursive: true });
+    const floodTerms = Array.from({ length: 45 }, (_, i) => `FloodRepoTerm${String(i + 1).padStart(2, '0')}`);
+    for (const ft of floodTerms) {
+      await fsp.writeFile(path.join(broadFloodVault, `${ft}.md`), `# ${ft}\nSynthetic vault entity ${ft}.\n`, 'utf8');
+    }
+    await fsp.writeFile(
+      path.join(broadFloodVault, 'Zelphos.md'),
+      '# Zelphos\nProprietary orchestration kernel for distributed clusters.\n',
+      'utf8',
+    );
+
+    const budgetIdx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'ExplicitAlpha', definition: 'Explicit system alpha' },
+            { canonical: 'ExplicitBeta', definition: 'Explicit system beta' },
+          ],
+        },
+      ],
+      vaultDir: broadFloodVault,
+      cacheDir: path.join(dir, 'cache2'),
+      confusionPairsPath: path.join(dir, 'pairs2.json'),
+    });
+
+    // Loose phonetic (pSim ~0.939 < 0.95) "zel foz" vs Zelphos is rejected for broad-implicit,
+    // while matching cleanly when Zelphos is an explicit term.
+    const looseText = `${floodTerms.join(' ')} ExplicitAlpha ExplicitBeta zel foz`;
+    const budgetRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: looseText }] },
+      budgetIdx,
+    );
+    assert.equal(budgetRes.matches.length, 40);
+    const budgetNames = new Set(budgetRes.matches.map((m) => m.canonical));
+    assert.ok(budgetNames.has('ExplicitAlpha'), 'Explicit terms must not be evicted by broad-implicit flood');
+    assert.ok(budgetNames.has('ExplicitBeta'), 'Explicit terms must not be evicted by broad-implicit flood');
+    assert.equal(
+      budgetNames.has('Zelphos'),
+      false,
+      'broad-implicit must reject phonetic candidates below 0.95 PanPhon similarity',
+    );
+
+    const explicitZelIdx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [{ canonical: 'Zelphos', definition: 'Orchestration kernel' }],
+        },
+      ],
+      cacheDir: path.join(dir, 'cache3'),
+      confusionPairsPath: path.join(dir, 'pairs3.json'),
+    });
+    const explicitZelRes = matchTranscriptGlossary(
+      { utterances: [{ speaker: 'Alex Rivera', text: 'Check zel foz today.' }] },
+      explicitZelIdx,
+    );
+    assert.ok(explicitZelRes.matches.some((m) => m.canonical === 'Zelphos'));
+  });
+});
+
+test('Wave 7A: runSessionEnrich wires link.allowedReadRoots, glossary.implicit, gwsRunner attachment export, and apple:system bounded context', async () => {
+  const { runSessionEnrich } = await import('../src/enrich/runner.mjs');
+
+  await withTempDir(async (dir) => {
+    const vaultDir = path.join(dir, 'vault');
+    const meetingsDir = path.join(vaultDir, 'Meetings');
+    const artifactsDir = path.join(meetingsDir, '_artifacts');
+    const extraRoot = path.join(dir, 'extra-repo');
+    await fsp.mkdir(meetingsDir, { recursive: true });
+    await fsp.mkdir(artifactsDir, { recursive: true });
+    await fsp.mkdir(extraRoot, { recursive: true });
+
+    await fsp.writeFile(
+      path.join(extraRoot, 'package.json'),
+      JSON.stringify({ name: 'atlas-sdk', description: 'Atlas SDK client' }),
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(meetingsDir, '2026-11-08 1700 Weekly Sync.md'),
+      [
+        '---',
+        'recurring_event_id: rec_wave7a',
+        'attendees: [Alex Rivera, Sam Lee]',
+        '---',
+        '# Weekly Sync',
+        'Prior decision: standardize on [[Dolt]] for versioned tables.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const startMs = Date.parse('2026-11-15T17:00:00Z');
+    const sessionId = `abc-defg-hij_${startMs}`;
+    const notePath = path.join(meetingsDir, '2026-11-15 1700 Weekly Sync.md');
+    await fsp.writeFile(
+      notePath,
+      `---\nsession_id: ${sessionId}\n---\n## Notes\n- Check Dolt migration\n`,
+      'utf8',
+    );
+
+    const transcriptPath = path.join(artifactsDir, `${sessionId}-transcript.json`);
+    await fsp.writeFile(
+      transcriptPath,
+      JSON.stringify({
+        sessionId,
+        meetingCode: 'abc-defg-hij',
+        title: 'Weekly Sync',
+        startTime: startMs,
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            timestamp: '17:01:00',
+            text: 'We confirmed Dolt and QuorumSync work with atlas-sdk.',
+          },
+          {
+            speaker: 'Sam Lee',
+            timestamp: '17:01:20',
+            text: 'Agreed, let us keep the AtlasDB spec updated before Friday.',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const eventsFile = path.join(dir, 'events.json');
+    await fsp.writeFile(
+      eventsFile,
+      JSON.stringify([
+        {
+          id: 'evt-cur-7a',
+          recurringEventId: 'rec_wave7a',
+          summary: 'Weekly Sync',
+          start: { dateTime: '2026-11-15T17:00:00Z' },
+          end: { dateTime: '2026-11-15T18:00:00Z' },
+          conferenceData: { conferenceId: 'abc-defg-hij' },
+          organizer: { displayName: 'Alex Rivera', email: 'alex@example.com' },
+          attendees: [
+            { displayName: 'Alex Rivera', email: 'alex@example.com', self: true },
+            { displayName: 'Sam Lee', email: 'sam@example.com', self: false },
+          ],
+          attachments: [
+            {
+              title: 'Migration Spec',
+              fileUrl: 'https://docs.google.com/document/d/doc-wave7a/edit',
+              mimeType: 'application/vnd.google-apps.document',
+            },
+          ],
+        },
+      ]),
+      'utf8',
+    );
+
+    const cfgPath = path.join(dir, 'enrich-config.json');
+    await fsp.writeFile(
+      cfgPath,
+      JSON.stringify({
+        vaultDir,
+        cacheDir: path.join(dir, 'cache'),
+        link: {
+          allowedReadRoots: [extraRoot],
+        },
+        glossary: {
+          implicit: {
+            enabled: true,
+            vault: true,
+            workspaceRoots: [],
+            calendarWindowDays: 14,
+            maxMatchedNotes: 3,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const mockModel = {
+      specificationVersion: 'v4',
+      provider: 'apple',
+      modelId: 'system',
+      supportedUrls: {},
+    };
+
+    const gwsCalls = [];
+    const res = await runSessionEnrich({
+      sessionId,
+      vaultDir,
+      eventsFile,
+      configPath: cfgPath,
+      stages: ['calendar', 'glossary', 'minutes', 'summarize'],
+      noLink: true,
+      minutesModel: 'apple:system',
+      summarizeModel: 'apple:system',
+      model: mockModel,
+      gwsRunner: async (args) => {
+        gwsCalls.push(args);
+        if (args[0] === 'drive' && args[2] === 'export') {
+          return '- **QuorumSync**: Two-phase sync service for AtlasDB clusters.';
+        }
+        return '{}';
+      },
+      generateTextImpl: async ({ output }) => {
+        if (output) {
+          return {
+            output: {
+              sections: [],
+              unclearSpans: [],
+            },
+            usage: { inputTokens: 10, outputTokens: 10 },
+            finishReason: 'stop',
+          };
+        }
+        return {
+          text: '### Summary\nConfirmed Dolt and QuorumSync integration.',
+          usage: { inputTokens: 10, outputTokens: 10 },
+          finishReason: 'stop',
+        };
+      },
+    });
+
+    assert.equal(res.status, 'done');
+    assert.ok(gwsCalls.some((a) => a[0] === 'drive' && a[1] === 'files' && a[2] === 'export'));
+
+    const glossaryOut = JSON.parse(
+      await fsp.readFile(path.join(artifactsDir, `${sessionId}-glossary.json`), 'utf8'),
+    );
+    const matchedNames = new Set(glossaryOut.matches.map((m) => m.canonical));
+    assert.ok(matchedNames.has('Dolt'));
+    assert.ok(matchedNames.has('QuorumSync'));
+    assert.ok(matchedNames.has('atlas-sdk'));
+    assert.ok(matchedNames.has('AtlasDB'));
+
+    // Editing current session's notePath must NOT invalidate cached glossary stage
+    await fsp.writeFile(
+      notePath,
+      `---\nsession_id: ${sessionId}\n---\n## Notes\n- Edited note body should not bust glossary cache\n`,
+      'utf8',
+    );
+    const resCached = await runSessionEnrich({
+      sessionId,
+      vaultDir,
+      eventsFile,
+      configPath: cfgPath,
+      stages: ['calendar', 'glossary'],
+      noLink: true,
+      gwsRunner: async (args) => {
+        if (args[0] === 'drive' && args[2] === 'export') {
+          return '- **QuorumSync**: Two-phase sync service for AtlasDB clusters.';
+        }
+        return '{}';
+      },
+    });
+    assert.equal(resCached.stages.calendar.status, 'cached');
+    assert.equal(resCached.stages.glossary.status, 'cached');
+  });
+});
+
+test('Wave 8: multi-word all-English implicit term guard rejects prose phrases while keeping domain terms', async () => {
+  const {
+    extractDocumentTerms,
+    extractWorkspaceTerms,
+    isAllEnglishImplicitPhrase,
+  } = await import('../src/glossary/index.mjs');
+
+  // 1. Direct predicate checks
+  assert.equal(isAllEnglishImplicitPhrase('How it works'), true);
+  assert.equal(isAllEnglishImplicitPhrase('Talk About'), true);
+  assert.equal(isAllEnglishImplicitPhrase('Port Already in Use'), true);
+  assert.equal(isAllEnglishImplicitPhrase('eIPP'), false);
+  assert.equal(isAllEnglishImplicitPhrase('SRR'), false);
+  assert.equal(isAllEnglishImplicitPhrase('Dolt'), false);
+  assert.equal(isAllEnglishImplicitPhrase('roas-software'), false);
+  assert.equal(isAllEnglishImplicitPhrase('GNC'), false);
+  assert.equal(isAllEnglishImplicitPhrase('Model Context Protocol'), false);
+  assert.equal(isAllEnglishImplicitPhrase('Atlas Sync'), false);
+  assert.equal(isAllEnglishImplicitPhrase('MS06'), false);
+
+  await withTempDir(async (dir) => {
+    // 2. Workspace & document loaders reject "How it works", "Talk About", "Port Already in Use"
+    const wsRoot = path.join(dir, 'ws');
+    const repoDir = path.join(wsRoot, 'atlas-core');
+    await fsp.mkdir(repoDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(repoDir, 'README.md'),
+      [
+        '# Atlas Core',
+        '## How it works',
+        '## Talk About',
+        '## Port Already in Use',
+        '## Atlas Sync',
+        '## Model Context Protocol',
+      ].join('\n'),
+      'utf8',
+    );
+    const wsTerms = await extractWorkspaceTerms([wsRoot]);
+    const wsNames = new Set(wsTerms.map((t) => t.canonical));
+    assert.equal(wsNames.has('How it works'), false);
+    assert.equal(wsNames.has('Talk About'), false);
+    assert.equal(wsNames.has('Port Already in Use'), false);
+    assert.ok(wsNames.has('Atlas Sync'));
+    assert.ok(wsNames.has('Model Context Protocol'));
+
+    const docNoise = extractDocumentTerms(
+      'Discussing eIPP and SRR plus roas-software and MS06.',
+      { title: 'Talk About' },
+    );
+    const docNames = new Set(docNoise.map((t) => t.canonical));
+    assert.equal(docNames.has('Talk About'), false);
+    assert.ok(docNames.has('eIPP'));
+    assert.ok(docNames.has('SRR'));
+    assert.ok(docNames.has('roas-software'));
+    assert.ok(docNames.has('MS06'));
+
+    // 3. Even if passed directly as broad-implicit / session-implicit, matchTranscriptGlossary blocks them,
+    //    while explicit terms stay untouched and domain implicit terms still match.
+    const idx = await buildOrLoadGlossaryIndex({
+      sources: [
+        {
+          type: 'inline',
+          terms: [
+            { canonical: 'Explicit How it works', definition: 'Explicitly configured entry' },
+            { canonical: 'How it works', sourceTier: 'broad-implicit' },
+            { canonical: 'Talk About', sourceTier: 'session-implicit' },
+            { canonical: 'Port Already in Use', sourceTier: 'broad-implicit' },
+            { canonical: 'Atlas Sync', sourceTier: 'session-implicit', definition: 'Atlas Sync service' },
+            { canonical: 'eIPP', sourceTier: 'session-implicit', definition: 'Integration pilot' },
+            { canonical: 'SRR', abbreviation: 'SRR', sourceTier: 'session-implicit', definition: 'System Readiness Review' },
+          ],
+        },
+      ],
+      relatedCalendarTerms: [
+        { canonical: 'How it works', definition: 'Should be filtered' },
+        { canonical: 'Talk About', definition: 'Should be filtered' },
+      ],
+      cacheDir: path.join(dir, 'cache'),
+      confusionPairsPath: path.join(dir, 'pairs.json'),
+    });
+
+    const matchRes = matchTranscriptGlossary(
+      {
+        utterances: [
+          {
+            speaker: 'Alex Rivera',
+            text: 'Let us talk about how it works when port already in use happens during Atlas Sync, Eipp, and SRR.',
+          },
+        ],
+      },
+      idx,
+    );
+    const matched = new Set(matchRes.matches.map((m) => m.canonical));
+    assert.equal(matched.has('How it works'), false);
+    assert.equal(matched.has('Talk About'), false);
+    assert.equal(matched.has('Port Already in Use'), false);
+    assert.ok(matched.has('Atlas Sync'));
+    assert.ok(matched.has('eIPP'));
+    assert.ok(matched.has('SRR'));
+  });
+});
+
+test('Wave 8: Confluence CQL implicit loader (mocked fetch) extracts eIPP/SRR, filters all-English titles, and degrades non-fatally when unset or failing', async () => {
+  const { fetchConfluenceImplicitTerms } = await import('../src/glossary/index.mjs');
+  const { runSessionEnrich } = await import('../src/enrich/runner.mjs');
+
+  const sampleCalendar = {
+    schemaVersion: 'calendar.v1',
+    matched: true,
+    matchType: 'code',
+    eventId: 'evt-conf-1',
+    recurringEventId: null,
+    title: 'VDI Team Weekly',
+    startTime: Date.parse('2026-11-15T17:00:00Z'),
+    endTime: Date.parse('2026-11-15T18:00:00Z'),
+    organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+    attendees: [],
+    description: 'Review eIPP and SRR status',
+    htmlLink: null,
+    location: null,
+    attachments: [],
+    links: [],
+  };
+  const sampleTranscript = {
+    sessionId: 'conf-test_1794330240000',
+    meetingCode: 'conf-test',
+    title: 'VDI Team Weekly',
+    startTime: Date.parse('2026-11-15T17:00:00Z'),
+    utterances: [
+      {
+        speaker: 'Alex Rivera',
+        timestamp: '17:00:10',
+        text: 'We need to talk about how it works for Eipp and SRR in Atlas Sync.',
+      },
+    ],
+  };
+
+  // 1. Disabled by default -> zero fetch calls
+  let fetchCalls = 0;
+  const disabledRes = await fetchConfluenceImplicitTerms({
+    calendar: sampleCalendar,
+    transcript: sampleTranscript,
+    confluenceConfig: { enabled: false },
+    env: {
+      CONFLUENCE_URL: 'https://wiki.example.invalid/wiki',
+      CONFLUENCE_USERNAME: 'alex@example.com',
+      CONFLUENCE_API_TOKEN: 'secret-conf-token-xyz',
+    },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  assert.equal(disabledRes.terms.length, 0);
+  assert.equal(fetchCalls, 0);
+
+  // 2. Missing env vars -> skipped cleanly, zero fetch calls
+  const missingEnvRes = await fetchConfluenceImplicitTerms({
+    calendar: sampleCalendar,
+    transcript: sampleTranscript,
+    confluenceConfig: { enabled: true },
+    env: {},
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  assert.equal(missingEnvRes.skipped, true);
+  assert.equal(missingEnvRes.reason, 'missing_credentials');
+  assert.equal(missingEnvRes.terms.length, 0);
+  assert.equal(fetchCalls, 0);
+
+  // 3. HTTP non-200 & network throws -> strictly non-fatal & zero secret leakage
+  const errRes = await fetchConfluenceImplicitTerms({
+    calendar: sampleCalendar,
+    transcript: sampleTranscript,
+    confluenceConfig: { enabled: true },
+    env: {
+      CONFLUENCE_URL: 'https://wiki.example.invalid/wiki',
+      CONFLUENCE_USERNAME: 'alex@example.com',
+      CONFLUENCE_API_TOKEN: 'secret-conf-token-xyz',
+    },
+    fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.terms.length, 0);
+  assert.equal(JSON.stringify(errRes).includes('secret-conf-token-xyz'), false);
+
+  const throwRes = await fetchConfluenceImplicitTerms({
+    calendar: sampleCalendar,
+    transcript: sampleTranscript,
+    confluenceConfig: { enabled: true },
+    env: {
+      CONFLUENCE_URL: 'https://wiki.example.invalid/wiki',
+      CONFLUENCE_USERNAME: 'alex@example.com',
+      CONFLUENCE_API_TOKEN: 'secret-conf-token-xyz',
+    },
+    fetchImpl: async () => {
+      throw new Error('network down');
+    },
+  });
+  assert.equal(throwRes.ok, false);
+  assert.equal(throwRes.terms.length, 0);
+
+  // 4. Mocked 200 Confluence CQL search extracts eIPP, SRR, Atlas Sync, rejects "How it works" & "Talk About"
+  const seenRequests = [];
+  const mockConfluenceFetch = async (url, init) => {
+    seenRequests.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            title: 'VDI Team Weekly',
+            excerpt: 'Tracked @@@hl@@@eIPP@@@endhl@@@ flight milestones and @@@hl@@@Atlas Sync@@@endhl@@@.',
+          },
+          {
+            title: 'N820FE UAS SRR Process',
+            excerpt: 'System Readiness Review (SRR) checklist and MS06 deliverables.',
+          },
+          {
+            title: 'How it works',
+            excerpt: 'Talk About common pitfalls and Port Already in Use troubleshooting.',
+          },
+          {
+            title: 'Talk About',
+            excerpt: 'General onboarding notes.',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  await withTempDir(async (dir) => {
+    const vaultDir = path.join(dir, 'vault');
+    const meetingsDir = path.join(vaultDir, 'Meetings');
+    const artifactsDir = path.join(meetingsDir, '_artifacts');
+    await fsp.mkdir(path.join(vaultDir, '.obsidian'), { recursive: true });
+    await fsp.mkdir(artifactsDir, { recursive: true });
+
+    const sessionId = sampleTranscript.sessionId;
+    await fsp.writeFile(
+      path.join(artifactsDir, `${sessionId}-transcript.json`),
+      JSON.stringify(sampleTranscript, null, 2),
+      'utf8',
+    );
+    const eventsFile = path.join(dir, 'events.json');
+    await fsp.writeFile(
+      eventsFile,
+      JSON.stringify([
+        {
+          id: 'evt-conf-1',
+          summary: 'VDI Team Weekly',
+          start: { dateTime: '2026-11-15T17:00:00Z' },
+          end: { dateTime: '2026-11-15T18:00:00Z' },
+          conferenceData: { conferenceId: 'conf-test' },
+          organizer: { displayName: 'Alex Rivera', email: 'alex@example.com' },
+          description: 'Review eIPP and SRR status',
+        },
+      ]),
+      'utf8',
+    );
+
+    const cfgPath = path.join(dir, 'enrich-config.json');
+    await fsp.writeFile(
+      cfgPath,
+      JSON.stringify({
+        vaultDir,
+        cacheDir: path.join(dir, 'cache'),
+        glossary: {
+          implicit: {
+            enabled: false,
+            confluence: {
+              enabled: true,
+              timeoutMs: 4000,
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const runRes = await runSessionEnrich({
+      sessionId,
+      vaultDir,
+      eventsFile,
+      configPath: cfgPath,
+      stages: ['calendar', 'glossary'],
+      noLink: true,
+      fetchImpl: mockConfluenceFetch,
+      env: {
+        ...process.env,
+        CONFLUENCE_URL: 'https://wiki.example.invalid/wiki/',
+        CONFLUENCE_USERNAME: 'alex@example.com',
+        CONFLUENCE_API_TOKEN: 'secret-conf-token-xyz',
+      },
+    });
+    assert.equal(runRes.status, 'done');
+    assert.equal(seenRequests.length, 1);
+    assert.match(seenRequests[0].url, /^https:\/\/wiki\.example\.invalid\/wiki\/rest\/api\/search\?cql=/);
+    const expectedBasic = Buffer.from('alex@example.com:secret-conf-token-xyz', 'utf8').toString('base64');
+    assert.equal(seenRequests[0].init.headers.Authorization, `Basic ${expectedBasic}`);
+
+    const glossaryOut = JSON.parse(
+      await fsp.readFile(path.join(artifactsDir, `${sessionId}-glossary.json`), 'utf8'),
+    );
+    const matchedNames = new Set(glossaryOut.matches.map((m) => m.canonical));
+    assert.ok(matchedNames.has('eIPP'), `Expected eIPP match in ${JSON.stringify(glossaryOut.matches)}`);
+    assert.ok(matchedNames.has('SRR'), `Expected SRR match in ${JSON.stringify(glossaryOut.matches)}`);
+    assert.equal(matchedNames.has('How it works'), false);
+    assert.equal(matchedNames.has('Talk About'), false);
+    assert.equal(matchedNames.has('Port Already in Use'), false);
+    assert.equal(JSON.stringify(glossaryOut).includes('secret-conf-token-xyz'), false);
+  });
 });

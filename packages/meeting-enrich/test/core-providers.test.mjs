@@ -106,9 +106,38 @@ test('Zod v4 schemas validate canonical v1 payloads and reject missing nullable 
       },
     ],
     description: null,
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: [],
   });
   assert.equal(cal.title, 'Weekly Sync');
+
+  const richCal = CalendarV1Schema.parse({
+    schemaVersion: 'calendar.v1',
+    matched: true,
+    matchType: 'time-window',
+    eventId: 'evt_456',
+    recurringEventId: 'rec_456',
+    title: 'AtlasDB Architecture Sync',
+    startTime: 1788990000000,
+    endTime: 1788993600000,
+    organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+    attendees: [],
+    description: 'Review PROJ-412',
+    htmlLink: 'https://www.google.com/calendar/event?eid=456',
+    location: 'Room 4B',
+    attachments: [
+      {
+        title: 'AtlasDB Design Doc',
+        fileUrl: 'https://docs.google.com/document/d/doc-atlas-123/edit',
+        fileId: 'doc-atlas-123',
+        mimeType: 'application/vnd.google-apps.document',
+      },
+    ],
+    links: ['https://docs.google.com/document/d/doc-atlas-123/edit'],
+  });
+  assert.equal(richCal.attachments[0].fileId, 'doc-atlas-123');
 
   const glossary = GlossaryV1Schema.parse({
     schemaVersion: 'glossary.v1',
@@ -356,6 +385,21 @@ test('loadEnrichConfig expands ~/, resolves $ENV_VAR tokens, sets local:default,
     assert.equal(defaultLoaded.config.summarize.model, DEFAULT_LOCAL_MODEL);
     assert.equal(defaultLoaded.config.providers.local.baseURL, DEFAULT_LOCAL_BASE_URL);
     assert.equal(defaultLoaded.config.cacheDir, path.join(fakeHome, '.cache', 'meeting-enrich'));
+    assert.deepEqual(defaultLoaded.config.link.allowedReadRoots, []);
+    assert.deepEqual(defaultLoaded.config.glossary.implicit, {
+      enabled: false,
+      vault: true,
+      workspaceRoots: [],
+      calendarWindowDays: 14,
+      maxMatchedNotes: 5,
+      confluence: {
+        enabled: false,
+        urlEnv: 'CONFLUENCE_URL',
+        usernameEnv: 'CONFLUENCE_USERNAME',
+        tokenEnv: 'CONFLUENCE_API_TOKEN',
+        timeoutMs: 4000,
+      },
+    });
 
     // Explicit config via MEETING_ENRICH_CONFIG
     const customConfigPath = path.join(tmpDir, 'custom-config.json');
@@ -364,6 +408,25 @@ test('loadEnrichConfig expands ~/, resolves $ENV_VAR tokens, sets local:default,
       JSON.stringify({
         vaultDir: '~/Obsidian/Work',
         cacheDir: '~/custom-cache',
+        link: {
+          allowedReadRoots: ['~/Projects/atlas-db', '~/Projects/atlas-db'],
+        },
+        glossary: {
+          implicit: {
+            enabled: true,
+            vault: false,
+            workspaceRoots: ['~/Projects/dolt-repo'],
+            calendarWindowDays: 7,
+            maxMatchedNotes: 3,
+            confluence: {
+              enabled: true,
+              urlEnv: 'CUSTOM_CONF_URL',
+              usernameEnv: 'CUSTOM_CONF_USER',
+              tokenEnv: 'CUSTOM_CONF_TOKEN',
+              timeoutMs: 2500,
+            },
+          },
+        },
         providers: {
           custom: {
             corpproxy: {
@@ -385,6 +448,23 @@ test('loadEnrichConfig expands ~/, resolves $ENV_VAR tokens, sets local:default,
     assert.equal(loaded.exists, true);
     assert.equal(loaded.config.vaultDir, path.join(fakeHome, 'Obsidian', 'Work'));
     assert.equal(loaded.config.cacheDir, path.join(fakeHome, 'custom-cache'));
+    assert.deepEqual(loaded.config.link.allowedReadRoots, [
+      path.join(fakeHome, 'Projects', 'atlas-db'),
+    ]);
+    assert.deepEqual(loaded.config.glossary.implicit, {
+      enabled: true,
+      vault: false,
+      workspaceRoots: [path.join(fakeHome, 'Projects', 'dolt-repo')],
+      calendarWindowDays: 7,
+      maxMatchedNotes: 3,
+      confluence: {
+        enabled: true,
+        urlEnv: 'CUSTOM_CONF_URL',
+        usernameEnv: 'CUSTOM_CONF_USER',
+        tokenEnv: 'CUSTOM_CONF_TOKEN',
+        timeoutMs: 2500,
+      },
+    });
     assert.equal(loaded.config.providers.google.apiKey, 'test-google-secret');
     assert.equal(loaded.config.providers.custom.corpproxy.apiKey, 'test-custom-secret');
     assert.equal(
@@ -396,6 +476,7 @@ test('loadEnrichConfig expands ~/, resolves $ENV_VAR tokens, sets local:default,
     assert.equal(redacted.providers.google.apiKey, '[REDACTED]');
     assert.equal(redacted.providers.custom.corpproxy.apiKey, '[REDACTED]');
     assert.equal(redacted.providers.custom.corpproxy.headers['x-api-key'], '[REDACTED]');
+    assert.equal(redacted.glossary.implicit.confluence.tokenEnv, 'CUSTOM_CONF_TOKEN');
     assert.equal(resolveEnvToken('$MISSING_VAR', env), '');
   });
 });

@@ -15,7 +15,9 @@ import { createSinkServer } from '../../../sink/server.mjs';
 import { runMeetingCalendarCli } from '../bin/meeting-calendar.mjs';
 import {
   backfillSinkCalendarTitles,
+  exportGoogleDocText,
   extractLinksFromEvent,
+  extractRelatedCalendarTerms,
   fetchEventsForWindow,
   matchMeetingCalendar,
   matchSessionToGcalEvent,
@@ -118,7 +120,22 @@ test('matchSessionToGcalEvent extracts rich calendar.v1 metadata for recurring t
       location: 'Virtual https://docs.example.com/room-notes',
       description:
         'Agenda: <a href="https://tracker.example.com/PROJ-42">PROJ-42</a> and https://wiki.example.com/spec.',
-      attachments: [{ fileUrl: 'https://drive.example.com/file/123' }],
+      attachments: [
+        {
+          title: 'Architecture Spec',
+          fileUrl: 'https://docs.google.com/document/d/doc-spec-123/edit',
+          mimeType: 'application/vnd.google-apps.document',
+        },
+        {
+          fileUrl: 'https://drive.google.com/open?id=drive-file-456',
+        },
+        {
+          title: 'Explicit File',
+          fileUrl: 'https://drive.example.com/file/123',
+          fileId: 'explicit-123',
+          mimeType: 'application/pdf',
+        },
+      ],
     },
     {
       id: 'evt_rec_1_20261117',
@@ -155,24 +172,53 @@ test('matchSessionToGcalEvent extracts rich calendar.v1 metadata for recurring t
     { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'tentative', self: false },
   ]);
   assert.match(matched.description, /PROJ-42/);
+  assert.equal(matched.htmlLink, 'https://www.google.com/calendar/event?eid=rec1');
+  assert.equal(matched.location, 'Virtual https://docs.example.com/room-notes');
+  assert.deepEqual(matched.attachments, [
+    {
+      title: 'Architecture Spec',
+      fileUrl: 'https://docs.google.com/document/d/doc-spec-123/edit',
+      fileId: 'doc-spec-123',
+      mimeType: 'application/vnd.google-apps.document',
+    },
+    {
+      title: null,
+      fileUrl: 'https://drive.google.com/open?id=drive-file-456',
+      fileId: 'drive-file-456',
+      mimeType: null,
+    },
+    {
+      title: 'Explicit File',
+      fileUrl: 'https://drive.example.com/file/123',
+      fileId: 'explicit-123',
+      mimeType: 'application/pdf',
+    },
+  ]);
   assert.deepEqual(matched.links, [
     'https://www.google.com/calendar/event?eid=rec1',
     'https://meet.google.com/abc-defg-hij',
     'https://docs.example.com/room-notes',
     'https://tracker.example.com/PROJ-42',
     'https://wiki.example.com/spec',
+    'https://docs.google.com/document/d/doc-spec-123/edit',
+    'https://drive.google.com/open?id=drive-file-456',
     'https://drive.example.com/file/123',
   ]);
 
   const validated = CalendarV1Schema.parse(toCalendarV1Payload(matched));
   assert.equal(validated.schemaVersion, 'calendar.v1');
   assert.equal(validated.attendees.length, 2);
+  assert.equal(validated.attachments.length, 3);
+  assert.equal(validated.htmlLink, 'https://www.google.com/calendar/event?eid=rec1');
 
   // Unmatched validates cleanly against CalendarV1Schema
   const unmatched = matchSessionToGcalEvent({ meetingCode: 'zzz-zzzz-zzz', startTime: 1700000000000 }, events);
   assert.equal(unmatched.matched, false);
   const unmatchedV1 = CalendarV1Schema.parse(toCalendarV1Payload(unmatched));
   assert.equal(unmatchedV1.matched, false);
+  assert.equal(unmatchedV1.htmlLink, null);
+  assert.equal(unmatchedV1.location, null);
+  assert.deepEqual(unmatchedV1.attachments, []);
   assert.deepEqual(unmatchedV1.attendees, []);
   assert.deepEqual(unmatchedV1.links, []);
 
@@ -559,4 +605,106 @@ test('calendar matching handles exclusive all-day end.date, custom Meet slugs, d
       await server.close().catch(() => {});
     }
   });
+});
+
+test('extractRelatedCalendarTerms extracts attendee/recurring +/-14d sibling terms and exportGoogleDocText degrades non-fatally', async () => {
+  const anchorStart = Date.parse('2026-11-15T18:00:00Z');
+  const currentCal = CalendarV1Schema.parse({
+    schemaVersion: 'calendar.v1',
+    matched: true,
+    matchType: 'time-window',
+    eventId: 'evt-current',
+    recurringEventId: 'rec-series-1',
+    title: 'Weekly Sync',
+    startTime: anchorStart,
+    endTime: anchorStart + 3600000,
+    organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+    attendees: [
+      { name: 'Alex Rivera', email: 'alex@example.com', responseStatus: 'accepted', self: true },
+      { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false },
+    ],
+    description: null,
+    htmlLink: null,
+    location: null,
+    attachments: [],
+    links: [],
+  });
+
+  const events = [
+    {
+      id: 'evt-current',
+      summary: 'Weekly Sync',
+      start: { dateTime: '2026-11-15T18:00:00Z' },
+      end: { dateTime: '2026-11-15T19:00:00Z' },
+      attendees: [{ displayName: 'Sam Lee', email: 'sam@example.com' }],
+    },
+    {
+      id: 'evt-sibling-att',
+      summary: 'AtlasDB Migration Prep',
+      start: { dateTime: '2026-11-10T18:00:00Z' },
+      end: { dateTime: '2026-11-10T19:00:00Z' },
+      attendees: [
+        { displayName: 'Sam Lee', email: 'sam@example.com' },
+        { displayName: 'Jordan Chen', email: 'jordan@example.com' },
+      ],
+      description: 'Coordinate PROJ-412 rollout.',
+    },
+    {
+      id: 'evt-sibling-rec',
+      recurringEventId: 'rec-series-1',
+      summary: 'Prior GRPC Review',
+      start: { dateTime: '2026-11-08T18:00:00Z' },
+      end: { dateTime: '2026-11-08T19:00:00Z' },
+    },
+    {
+      id: 'evt-outside-window',
+      summary: 'Old Quarterly Offsite',
+      start: { dateTime: '2026-10-01T18:00:00Z' },
+      end: { dateTime: '2026-10-01T19:00:00Z' },
+      attendees: [{ displayName: 'Sam Lee', email: 'sam@example.com' }],
+    },
+    {
+      id: 'evt-unrelated',
+      summary: 'External Vendor Demo',
+      start: { dateTime: '2026-11-14T18:00:00Z' },
+      end: { dateTime: '2026-11-14T19:00:00Z' },
+      attendees: [{ displayName: 'Other Person', email: 'other@example.com' }],
+    },
+  ];
+
+  const { siblingEvents, relatedCalendarTerms } = extractRelatedCalendarTerms(currentCal, events, {
+    windowDays: 14,
+  });
+  assert.equal(siblingEvents.length, 2);
+  const canonicals = new Set(relatedCalendarTerms.map((t) => t.canonical));
+  assert.ok(canonicals.has('AtlasDB'));
+  assert.ok(canonicals.has('Jordan Chen'));
+  assert.ok(canonicals.has('PROJ-412'));
+  assert.ok(canonicals.has('GRPC'));
+  assert.equal(canonicals.has('Other Person'), false);
+  assert.ok(relatedCalendarTerms.every((t) => t.sourceTier === 'session-implicit'));
+
+  const exported = await exportGoogleDocText('doc-atlas-123', {
+    maxChars: 30,
+    runner: async (args) => {
+      assert.deepEqual(args, [
+        'drive',
+        'files',
+        'export',
+        '--params',
+        JSON.stringify({ fileId: 'doc-atlas-123', mimeType: 'text/plain' }),
+      ]);
+      return 'AtlasDB SQL schema notes for migration review.';
+    },
+  });
+  assert.equal(exported.fileId, 'doc-atlas-123');
+  assert.equal(exported.truncated, true);
+  assert.ok(exported.text.length <= 30);
+
+  const offline = await exportGoogleDocText('doc-atlas-123', {
+    runner: async () => {
+      throw new Error('offline');
+    },
+  });
+  assert.equal(offline, null);
 });

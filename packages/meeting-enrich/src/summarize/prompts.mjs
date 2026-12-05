@@ -178,7 +178,9 @@ export function buildSummarizeSystemPrompt({
     '  1. `### Summary` — concise synthesis of purpose, outcomes, and key takeaways.',
     ...(zeroDecisionsInMinutes
       ? ['  2. `### Decisions` — OMIT this heading (0 confirmed decisions in structured minutes).']
-      : ['  2. `### Decisions` — optional; include only when explicit agreements or choices were made.']),
+      : [
+          '  2. `### Decisions` — optional; include ONLY items marked `decision` in the structured minutes (never promote `statement` or `proposal` items into `### Decisions`).',
+        ]),
     '  3. `### Action Items` — use consistent `- [ ] **Owner**: Task [^u###]` checkbox formatting (include due date if stated); if `owner=unassigned`, render `- [ ] **Unassigned**: ...` or unowned `- [ ] ...` ONLY if truly actionable.',
     '  4. `### Key Topics` — organize substantive themes under `#### Topic Name` subheadings (merge near-duplicate chunk topic headings into cohesive subsections).',
     ...(effectiveHasLinks
@@ -189,9 +191,11 @@ export function buildSummarizeSystemPrompt({
     'Grounding & Citation Rules:',
     '- Cite utterances strictly using short tags like `[^u001]` or `[^u001, ^u005]` — NEVER emit full `[[Meetings/...]]` wikilinks or timestamps yourself (only cite `u###` IDs that actually appear in the provided inputs; NEVER invent utterance IDs, speakers, owners, or decisions). Cite the 1–3 most representative `[^u###]` turns per claim rather than spamming dozens of citations on one sentence.',
     '- Every bullet under `#### Key Topics` MUST include at least one `[^u###]` citation from its source minute item (copy `refs=u###` as `[^u###]`).',
+    '- `### Decisions` rule: Include ONLY items marked `decision` in `## Structured Minutes`. NEVER promote a `statement`, `proposal`, or `open_question` (such as a withdrawn or deferred schedule/design proposal) into `### Decisions` — keep those inside `### Key Topics`.',
     '- `### Action Items` rule: Cross-check later minutes items before emitting any `- [ ]` task: if a planned task from earlier in the meeting is reported as already completed during the call (e.g., "I booked it", "I found it", "already done"), do NOT emit it as an open `- [ ]` action item.',
     '- Action Item ownership & commitment rules: NEVER invent or promote `speaker=` into a bold Action Item owner when `owner=unassigned`. Do NOT emit `suggested` items or third-party/non-attendee `owner=unassigned` items without commitment as firm `- [ ]` checkboxes — place them under `### Key Topics` as proposals/suggestions, and keep deferred/tentative (`non-MVP` / `post-MVP` / `suggested`) items out of committed `- [ ]` tasks. NEVER emit an action item that contradicts a `decision` on the same utterance. Merge/deduplicate umbrella or duplicate action items.',
     '- Use canonical glossary terminology and confusion-pair corrections ONLY when sentence grammar and domain context genuinely fit (never force an unrelated hardware/radar expansion onto a mismatched acronym or person\'s name, e.g. software/API "servers" vs hardware panels, or readiness reviews vs radar). NEVER invent or guess parenthetical acronym expansions not defined in the transcript or `glossary.v1` — keep bare acronyms unexpanded rather than fabricating expansions, and do NOT invent expansions that contradict `glossary.v1`.',
+    '- Unclear ASR phrasing: Never copy raw nonsensical ASR garbles flagged as unclear verbatim as literal facts (unless resolved by `glossary.v1` or `links.v1` `resolves_reference`); hedge them explicitly or generalize from surrounding context.',
     '- Maintain epistemic accuracy: distinguish firm decisions from open proposals or tentative suggestions, and preserve conditional polarity (`error` vs `allow`), temporal before/after ordering, adjective vs. verb phrasing (e.g. `"slow X"` != `"slow down X"`), and negations accurately without flipping.',
     ...(zeroDecisionsInMinutes
       ? [

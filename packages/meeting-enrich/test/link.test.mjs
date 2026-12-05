@@ -123,6 +123,9 @@ function makeSampleCalendar() {
       { name: 'Sam Lee', email: 'sam@example.com', responseStatus: 'accepted', self: false },
     ],
     description: 'Tracking ticket PROJ-10 and https://docs.example.com/agenda',
+    htmlLink: null,
+    location: null,
+    attachments: [],
     links: ['https://docs.example.com/agenda'],
   };
 }
@@ -1944,4 +1947,95 @@ test('discoverMeetingLinks falls back to stdio MCP server when mcpCapabilities.h
     assert.equal(parsedProse.trace.steps, 1);
     assert.equal(proseProgress.some((e) => e.type === 'schema_repair'), false);
   });
+});
+
+test('permissions policy allows read-only gws/acli leaf commands with single-quoted --params, blocks -o/--output and -w/--web, and prompt surfaces calendar leads', () => {
+  const allowedExecs = [
+    "gws docs documents get --params '{\"documentId\":\"doc-123\"}'",
+    "gws drive files get --params '{\"fileId\":\"file-123\"}'",
+    "gws drive files export --params '{\"fileId\":\"file-123\",\"mimeType\":\"text/plain\"}'",
+    "gws drive files list --params '{\"q\":\"trashed = false\"}'",
+    'acli confluence page view --id 12345',
+    'acli confluence blog view --id 678',
+    'acli confluence blog list --space ENG',
+    'acli confluence space view --key ENG',
+    'acli confluence space list',
+    'acli jira workitem view PROJ-412',
+    "acli jira workitem search --jql 'project = PROJ'",
+  ];
+  for (const cmd of allowedExecs) {
+    const res = evaluateToolPermission({ kind: 'execute', rawInput: { command: cmd } });
+    assert.equal(res.allowed, true, `Expected allowed for "${cmd}", got: ${res.reason}`);
+  }
+
+  const blockedExecs = [
+    "gws drive files export --params '{\"fileId\":\"file-123\",\"mimeType\":\"text/plain\"}' -o /tmp/out.txt",
+    "gws drive files export --params '{\"fileId\":\"file-123\"}' --output /tmp/out.txt",
+    "gws drive files export --params '{\"fileId\":\"file-123\"}' --output=/tmp/out.txt",
+    "gws docs documents get --params '{\"documentId\":\"doc-123\"}' -o=/tmp/out.txt",
+    'gws docs documents create --title Test',
+    'gws drive files delete --file-id file-123',
+    'acli jira workitem view PROJ-412 -w',
+    'acli jira workitem view PROJ-412 --web',
+    'acli confluence page view --id 12345 --web',
+    'acli jira workitem edit PROJ-412',
+    'acli confluence page update --id 12345',
+    'gws docs documents get --params "{\\"documentId\\":\\"doc-123\\"}"',
+  ];
+  for (const cmd of blockedExecs) {
+    const res = evaluateToolPermission({ kind: 'execute', rawInput: { command: cmd } });
+    assert.equal(res.allowed, false, `Expected blocked for "${cmd}"`);
+  }
+
+  const prompt = buildDiscoveryPrompt({
+    minutes: makeSampleMinutes(),
+    calendar: {
+      schemaVersion: 'calendar.v1',
+      matched: true,
+      matchType: 'time-window',
+      eventId: 'evt_7a',
+      recurringEventId: 'rec_series_7a',
+      title: 'AtlasDB Sync',
+      startTime: Date.parse('2026-11-10T17:00:00Z'),
+      endTime: Date.parse('2026-11-10T18:00:00Z'),
+      organizer: { name: 'Alex Rivera', email: 'alex@example.com' },
+      attendees: [{ name: 'Alex Rivera', email: 'alex@example.com', responseStatus: 'accepted', self: true }],
+      description:
+        'See https://docs.google.com/document/d/doc-atlas-1/edit, https://example.atlassian.net/wiki/spaces/ENG/pages/42, https://example.atlassian.net/browse/PROJ-412, and https://github.com/example/atlas/pull/9.',
+      htmlLink: 'https://www.google.com/calendar/event?eid=7a',
+      location: 'Building 2 / Room B',
+      attachments: [
+        {
+          title: 'AtlasDB Spec',
+          fileUrl: 'https://docs.google.com/document/d/doc-atlas-1/edit',
+          fileId: 'doc-atlas-1',
+          mimeType: 'application/vnd.google-apps.document',
+        },
+      ],
+      links: [
+        'https://www.google.com/calendar/event?eid=7a',
+        'https://meet.google.com/abc-defg-hij',
+        'https://docs.google.com/document/d/doc-atlas-1/edit',
+      ],
+    },
+    vaultDir: '/tmp/vault',
+  });
+
+  // Excluded explicit Meet/Calendar URLs remain in Exclude
+  assert.match(prompt, /Already-Explicit References \(Exclude\)/);
+  assert.match(prompt, /https:\/\/www\.google\.com\/calendar\/event\?eid=7a/);
+  assert.match(prompt, /https:\/\/meet\.google\.com\/abc-defg-hij/);
+
+  // Active inspection leads & single-quoted --params syntax
+  assert.match(prompt, /recurringEventId: rec_series_7a/);
+  assert.match(prompt, /location: Building 2 \/ Room B/);
+  assert.match(prompt, /AtlasDB Spec/);
+  assert.match(prompt, /fileId=doc-atlas-1/);
+  assert.match(prompt, /application\/vnd\.google-apps\.document/);
+  assert.match(prompt, /https:\/\/example\.atlassian\.net\/wiki\/spaces\/ENG\/pages\/42/);
+  assert.match(prompt, /https:\/\/example\.atlassian\.net\/browse\/PROJ-412/);
+  assert.match(prompt, /https:\/\/github\.com\/example\/atlas\/pull\/9/);
+  assert.match(prompt, /--params '\{"documentId":"doc-atlas-1"\}'/);
+  assert.match(prompt, /--params '\{"fileId":"doc-atlas-1","mimeType":"text\/plain"\}'/);
+  assert.match(prompt, /single-quoted `--params/);
 });
