@@ -1,19 +1,33 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import {
   contractHomePath,
+  expandHomePath,
   loadConfig,
   normalizeConfig,
   resolveConfigPath,
+  resolveVaultPaths,
   saveConfig,
 } from './config.mjs';
-import { SinkEngine, SinkNotFoundError, SinkValidationError } from './core.mjs';
+import {
+  SinkEngine,
+  SinkNotFoundError,
+  SinkValidationError,
+  toPosixRelPath,
+  writeFileAtomic,
+} from './core.mjs';
 import { SINK_VERSION, createSinkServer } from './server.mjs';
 import { getServiceStatus, installService, uninstallService } from './service.mjs';
+
+const DEFAULT_PLUGIN_DIR = fileURLToPath(
+  new URL('../packages/meeting-obsidian/dist', import.meta.url),
+);
 
 const ROOT_HELP = `meet-sink v${SINK_VERSION} — Local Obsidian Markdown sink & service manager for Google Meet
 
@@ -27,6 +41,8 @@ Commands:
                            Manage native launchd (macOS) or systemd --user (Linux) service
   session list             List recorded sessions from the vault state store
   hook run <session-id>    Execute or dry-run the Stage 3 post-call hook command
+  transcript backfill-ids  Re-render *-transcript.md with deterministic ^u### block IDs
+  plugin install           Install the Obsidian plugin and Meetings.base view into the vault
 
 Global Options:
   --config <path>          Override config file path (or set MEET_SINK_CONFIG)
@@ -38,6 +54,8 @@ Examples:
   meet-sink service install --vault-dir "~/Documents/Obsidian" --dry-run
   meet-sink session list --json
   meet-sink hook run abc-defg-hij_1762984812000 --dry-run
+  meet-sink transcript backfill-ids --dry-run
+  meet-sink plugin install --enable
 `;
 
 const SERVE_HELP = `Usage:
@@ -217,6 +235,90 @@ Examples:
   meet-sink hook run abc-defg-hij_1762984812000 --dry-run
   meet-sink hook run abc-defg-hij_1762984812000 --cmd "env | grep ^MEET_"
 `;
+
+const TRANSCRIPT_HELP = `Usage:
+  meet-sink transcript <backfill-ids> [options]
+
+Subcommands:
+  backfill-ids             Re-render *-transcript.md from canonical *-transcript.json with ^u### IDs
+
+Examples:
+  meet-sink transcript backfill-ids --dry-run
+  meet-sink transcript backfill-ids --json
+`;
+
+const TRANSCRIPT_BACKFILL_HELP = `Usage:
+  meet-sink transcript backfill-ids [--vault-dir <path>] [--config <path>] [--dry-run] [--json]
+
+Options:
+  --vault-dir <path>       Obsidian vault directory override (accepts ~/...)
+  --config <path>          Override config file path
+  --dry-run                Report changes without writing *-transcript.md files
+  --json                   Output backfill summary as JSON
+  -h, --help               Show this help
+
+Examples:
+  meet-sink transcript backfill-ids --dry-run
+  meet-sink transcript backfill-ids --json
+`;
+
+const PLUGIN_HELP = `Usage:
+  meet-sink plugin <install> [options]
+
+Subcommands:
+  install                  Copy meeting-enrich Obsidian plugin into .obsidian/plugins/ and write Meetings.base
+
+Examples:
+  meet-sink plugin install --enable
+  meet-sink plugin install --plugin-dir ./packages/meeting-obsidian/dist --dry-run
+`;
+
+const PLUGIN_INSTALL_HELP = `Usage:
+  meet-sink plugin install [--plugin-dir <path>] [--enable] [--vault-dir <path>] [--config <path>] [--dry-run] [--json]
+
+Options:
+  --plugin-dir <path>      Source directory containing manifest.json and main.js
+  --enable                 Add "meeting-enrich" to .obsidian/community-plugins.json
+  --vault-dir <path>       Obsidian vault directory override (accepts ~/...)
+  --config <path>          Override config file path
+  --dry-run                Validate and print planned plugin install actions without writing
+  --json                   Output install result as JSON
+  -h, --help               Show this help
+
+Examples:
+  meet-sink plugin install --enable
+  meet-sink plugin install --plugin-dir /tmp/dist --vault-dir "~/Documents/Obsidian" --json
+`;
+
+function renderMeetingsBaseYaml({ meetingsRelFolder, artifactsRelFolder }) {
+  const lines = ['filters:', '  and:'];
+  if (meetingsRelFolder && meetingsRelFolder !== '.') {
+    lines.push(`    - file.inFolder(${JSON.stringify(meetingsRelFolder)})`);
+  }
+  if (
+    artifactsRelFolder &&
+    artifactsRelFolder !== '.' &&
+    artifactsRelFolder !== meetingsRelFolder
+  ) {
+    lines.push(`    - ${JSON.stringify(`!file.inFolder(${JSON.stringify(artifactsRelFolder)})`)}`);
+  }
+  lines.push(
+    '    - note.type == "meeting"',
+    'views:',
+    '  - type: table',
+    '    name: "All Meetings"',
+    '    order:',
+    '      - file.name',
+    '      - date',
+    '      - meeting_code',
+    '      - started_at',
+    '    sort:',
+    '      - property: date',
+    '        direction: DESC',
+    '',
+  );
+  return lines.join('\n');
+}
 
 function parseFlags(tokens, { valueFlags = [], booleanFlags = [] } = {}, helpHint = 'meet-sink --help') {
   const valueSet = new Set(valueFlags);
@@ -852,6 +954,290 @@ export async function runCli(
       }
 
       writeErr(`Unknown hook subcommand "${sub}".\nRun "meet-sink hook --help" for usage.`);
+      return 1;
+    }
+
+    // --- transcript ---
+    if (command === 'transcript') {
+      if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h') {
+        writeOut(TRANSCRIPT_HELP);
+        return 0;
+      }
+      const sub = rest[0];
+      const subRest = rest.slice(1);
+
+      if (sub === 'backfill-ids') {
+        const { flags, positionals } = parseFlags(
+          subRest,
+          {
+            valueFlags: ['vault-dir', 'config'],
+            booleanFlags: ['dry-run', 'json'],
+          },
+          'meet-sink transcript backfill-ids --help',
+        );
+        if (flags.help) {
+          writeOut(TRANSCRIPT_BACKFILL_HELP);
+          return 0;
+        }
+        if (positionals.length > 0) {
+          writeErr(
+            `Unexpected argument "${positionals[0]}".\nRun "meet-sink transcript backfill-ids --help" for usage.`,
+          );
+          return 1;
+        }
+
+        const loaded = await loadConfig({ configPath: flags.config, env, homeDir });
+        const effectiveConfig = normalizeConfig(
+          {
+            ...loaded.config,
+            ...(flags['vault-dir'] !== undefined ? { vaultDir: flags['vault-dir'] } : undefined),
+          },
+          { homeDir },
+        );
+        if (!effectiveConfig.vaultDir) {
+          writeErr(missingVaultError());
+          return 1;
+        }
+
+        const dryRun = Boolean(flags['dry-run']);
+        const engine = new SinkEngine({ config: effectiveConfig, homeDir });
+        const result = await engine.backfillTranscriptBlockIds({ dryRun });
+
+        if (flags.json) {
+          writeOut(JSON.stringify(result, null, 2));
+        } else {
+          writeOut(
+            `${dryRun ? '[dry-run] ' : ''}Backfilled transcript block IDs in ${engine.getVaultDirDisplay()}: ${result.updated} updated, ${result.unchanged} unchanged, ${result.skipped} skipped (total: ${result.total})`,
+          );
+        }
+        return 0;
+      }
+
+      writeErr(`Unknown transcript subcommand "${sub}".\nRun "meet-sink transcript --help" for usage.`);
+      return 1;
+    }
+
+    // --- plugin ---
+    if (command === 'plugin') {
+      if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h') {
+        writeOut(PLUGIN_HELP);
+        return 0;
+      }
+      const sub = rest[0];
+      const subRest = rest.slice(1);
+
+      if (sub === 'install') {
+        const { flags, positionals } = parseFlags(
+          subRest,
+          {
+            valueFlags: ['plugin-dir', 'vault-dir', 'config'],
+            booleanFlags: ['enable', 'dry-run', 'json'],
+          },
+          'meet-sink plugin install --help',
+        );
+        if (flags.help) {
+          writeOut(PLUGIN_INSTALL_HELP);
+          return 0;
+        }
+        if (positionals.length > 0) {
+          writeErr(
+            `Unexpected argument "${positionals[0]}".\nRun "meet-sink plugin install --help" for usage.`,
+          );
+          return 1;
+        }
+
+        const loaded = await loadConfig({ configPath: flags.config, env, homeDir });
+        const effectiveConfig = normalizeConfig(
+          {
+            ...loaded.config,
+            ...(flags['vault-dir'] !== undefined ? { vaultDir: flags['vault-dir'] } : undefined),
+          },
+          { homeDir },
+        );
+        if (!effectiveConfig.vaultDir) {
+          writeErr(missingVaultError());
+          return 1;
+        }
+
+        const paths = resolveVaultPaths(effectiveConfig.vaultDir, {
+          meetingsSubdir: effectiveConfig.meetingsSubdir,
+          artifactsSubdir: effectiveConfig.artifactsSubdir,
+          homeDir,
+        });
+
+        const pluginDirAbs = flags['plugin-dir']
+          ? expandHomePath(flags['plugin-dir'], homeDir)
+          : DEFAULT_PLUGIN_DIR;
+
+        const manifestSrc = path.join(pluginDirAbs, 'manifest.json');
+        const mainJsSrc = path.join(pluginDirAbs, 'main.js');
+        const stylesCssSrc = path.join(pluginDirAbs, 'styles.css');
+
+        let manifestRaw;
+        try {
+          const st = await fsp.stat(manifestSrc);
+          if (!st.isFile()) {
+            throw new Error('manifest.json is not a regular file');
+          }
+          manifestRaw = await fsp.readFile(manifestSrc, 'utf8');
+        } catch (err) {
+          writeErr(
+            `Error: Missing plugin manifest.json in ${pluginDirAbs}: ${err?.message || err}`,
+          );
+          return 1;
+        }
+
+        let manifestJson;
+        try {
+          manifestJson = JSON.parse(manifestRaw);
+        } catch (err) {
+          writeErr(`Error: Invalid JSON in ${manifestSrc}: ${err?.message || err}`);
+          return 1;
+        }
+        if (!manifestJson || typeof manifestJson !== 'object' || Array.isArray(manifestJson)) {
+          writeErr(`Error: manifest.json in ${pluginDirAbs} must be a JSON object.`);
+          return 1;
+        }
+        if (manifestJson.id !== 'meeting-enrich') {
+          writeErr(
+            `Error: manifest.json in ${pluginDirAbs} has id "${manifestJson.id ?? ''}", expected "meeting-enrich".`,
+          );
+          return 1;
+        }
+
+        try {
+          const st = await fsp.stat(mainJsSrc);
+          if (!st.isFile()) {
+            throw new Error('main.js is not a regular file');
+          }
+        } catch (err) {
+          writeErr(`Error: Missing plugin main.js in ${pluginDirAbs}: ${err?.message || err}`);
+          return 1;
+        }
+
+        const filesToCopy = ['manifest.json', 'main.js'];
+        try {
+          const st = await fsp.stat(stylesCssSrc);
+          if (st.isFile()) {
+            filesToCopy.push('styles.css');
+          }
+        } catch {
+          // styles.css is optional
+        }
+
+        const dryRun = Boolean(flags['dry-run']);
+        const enablePlugin = Boolean(flags.enable);
+        const pluginId = 'meeting-enrich';
+        const targetPluginDir = path.join(
+          paths.obsidianRootAbs,
+          '.obsidian',
+          'plugins',
+          pluginId,
+        );
+        const communityPluginsPath = path.join(
+          paths.obsidianRootAbs,
+          '.obsidian',
+          'community-plugins.json',
+        );
+
+        let enabledList = null;
+        if (enablePlugin) {
+          let existingList = [];
+          try {
+            const rawPlugins = await fsp.readFile(communityPluginsPath, 'utf8');
+            if (rawPlugins.trim()) {
+              const parsed = JSON.parse(rawPlugins);
+              if (!Array.isArray(parsed)) {
+                throw new Error('community-plugins.json must be a JSON array');
+              }
+              existingList = parsed;
+            }
+          } catch (err) {
+            if (!err || err.code !== 'ENOENT') {
+              throw err;
+            }
+          }
+          enabledList = existingList.includes(pluginId)
+            ? existingList
+            : [...existingList, pluginId];
+        }
+
+        const meetingsRelFolder = toPosixRelPath(paths.obsidianRootAbs, paths.meetingsDirAbs);
+        const artifactsRelFolder = toPosixRelPath(paths.obsidianRootAbs, paths.artifactsDirAbs);
+        const baseFilePath = path.join(paths.meetingsDirAbs, 'Meetings.base');
+        const baseFileContent = renderMeetingsBaseYaml({
+          meetingsRelFolder,
+          artifactsRelFolder,
+        });
+
+        let baseFileStatus = 'unchanged';
+        if (dryRun) {
+          baseFileStatus = fs.existsSync(baseFilePath) ? 'already_exists' : 'would_create';
+        } else {
+          await fsp.mkdir(targetPluginDir, { recursive: true });
+          for (const filename of filesToCopy) {
+            const content = await fsp.readFile(path.join(pluginDirAbs, filename));
+            await writeFileAtomic(path.join(targetPluginDir, filename), content);
+          }
+
+          if (enablePlugin && enabledList) {
+            await writeFileAtomic(
+              communityPluginsPath,
+              `${JSON.stringify(enabledList, null, 2)}\n`,
+            );
+          }
+
+          await fsp.mkdir(paths.meetingsDirAbs, { recursive: true });
+          try {
+            await fsp.writeFile(baseFilePath, baseFileContent, {
+              flag: 'wx',
+              encoding: 'utf8',
+            });
+            baseFileStatus = 'created';
+          } catch (err) {
+            if (err && err.code === 'EEXIST') {
+              baseFileStatus = 'already_exists';
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const payload = {
+          ok: true,
+          dryRun,
+          pluginId,
+          pluginDir: pluginDirAbs,
+          targetDir: targetPluginDir,
+          targetDirDisplay: contractHomePath(targetPluginDir, homeDir),
+          copiedFiles: filesToCopy,
+          enabled: enablePlugin,
+          communityPluginsPath: enablePlugin ? communityPluginsPath : null,
+          baseFilePath,
+          baseFilePathDisplay: contractHomePath(baseFilePath, homeDir),
+          baseFileStatus,
+          meetingsRelFolder,
+        };
+
+        if (flags.json) {
+          writeOut(JSON.stringify(payload, null, 2));
+        } else {
+          writeOut(
+            `${dryRun ? '[dry-run] Would install' : 'Installed'} plugin "${pluginId}" to ${payload.targetDirDisplay} (${filesToCopy.join(', ')})`,
+          );
+          if (enablePlugin) {
+            writeOut(
+              `${dryRun ? '[dry-run] Would enable' : 'Enabled'} "${pluginId}" in ${contractHomePath(communityPluginsPath, homeDir)}`,
+            );
+          }
+          writeOut(
+            `Meetings.base (${payload.baseFilePathDisplay}): ${baseFileStatus}`,
+          );
+        }
+        return 0;
+      }
+
+      writeErr(`Unknown plugin subcommand "${sub}".\nRun "meet-sink plugin --help" for usage.`);
       return 1;
     }
 

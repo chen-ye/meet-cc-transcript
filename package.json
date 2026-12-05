@@ -9,17 +9,22 @@
   "files": [
     "sink/",
     "meet-transcript.user.js",
+    "packages/meeting-obsidian/dist/",
     "README.md"
   ],
   "engines": {
     "node": ">=20"
   },
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "test": "node --test test/*.test.mjs",
     "test:live": "node scripts/verify-live-meet.mjs",
-    "check": "node --check meet-transcript.user.js && oxlint && node --test test/*.test.mjs"
+    "backfill:titles": "node scripts/backfill-gcal-titles.mjs",
+    "check": "node --check meet-transcript.user.js && oxlint && node --test 'test/*.test.mjs' 'packages/*/test/*.test.mjs' && npm --workspace packages/meeting-obsidian run build"
   },
   "repository": {
     "type": "git",

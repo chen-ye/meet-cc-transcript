@@ -464,7 +464,7 @@
       }
     },
 
-    async updateSessionTitle(id, title) {
+    async updateSessionTitle(id, title, { bumpUpdated = true } = {}) {
       if (!id || !title) return;
       try {
         const db = await this.getDB();
@@ -477,7 +477,9 @@
             if (session) {
               if (session.title !== title) {
                 session.title = title;
-                session.lastUpdated = Math.max(session.lastUpdated || 0, Date.now());
+                if (bumpUpdated) {
+                  session.lastUpdated = Math.max(session.lastUpdated || 0, Date.now());
+                }
               }
               const putReq = store.put(session);
               putReq.onsuccess = () => resolve(session);
@@ -2324,23 +2326,23 @@
         }
       });
 
-      const emitSinkConfig = (announce = true) => {
+      const emitSinkConfig = (announce = true, sync = true) => {
         const enabled = Boolean(this.shadowRoot.getElementById('chk-sink-enabled')?.checked);
         const url = this.shadowRoot.getElementById('input-sink-url')?.value || SINK_DEFAULT_URL;
         const authToken = this.shadowRoot.getElementById('input-sink-token')?.value || '';
         const saved = saveSinkConfig({ enabled, url, authToken });
         this.syncSinkConfigInputs();
-        this.dispatchEvent(new CustomEvent('sink-config-changed', { detail: { config: saved, announce } }));
+        this.dispatchEvent(new CustomEvent('sink-config-changed', { detail: { config: saved, announce, sync } }));
       };
 
       this.shadowRoot.getElementById('chk-sink-enabled')?.addEventListener('change', () => {
-        emitSinkConfig(true);
+        emitSinkConfig(true, true);
       });
       this.shadowRoot.getElementById('btn-sink-save')?.addEventListener('click', () => {
-        emitSinkConfig(true);
+        emitSinkConfig(true, true);
       });
       this.shadowRoot.getElementById('btn-sink-sync-history')?.addEventListener('click', () => {
-        emitSinkConfig(false);
+        emitSinkConfig(false, false);
         this.dispatchEvent(new CustomEvent('sink-sync-history'));
       });
 
@@ -3327,9 +3329,14 @@
       const res = await sinkRequest('PUT', `/v1/sessions/${encodeURIComponent(session.id)}`, body);
       if (res.ok) {
         const noteRelPath = res.data?.session?.noteRelPath || res.data?.noteRelPath || res.data?.notePath || '';
+        const serverTitleRaw = res.data?.session?.title || '';
+        const titleUpdated = await applyServerTitleToLocal(session, serverTitleRaw);
+        if (titleUpdated) {
+          state.hudElement?.refreshHistory?.();
+        }
         if (session.id === state.sessionId) {
           state.sinkStarted = true;
-          state.lastSyncedTitle = body.title;
+          state.lastSyncedTitle = titleUpdated ? session.title : body.title;
           if (noteRelPath) {
             state.noteRelPath = noteRelPath;
           }
@@ -3427,48 +3434,111 @@
     }
   }
 
-  let backfillInProgress = false;
-  async function syncHistoryBackfill({ forceAll = false, manual = false } = {}) {
-    if (backfillInProgress) return { synced: 0, skipped: true };
-    const cfg = loadSinkConfig();
-    if (!manual && !cfg.enabled) return { synced: 0, skipped: true };
+  async function applyServerTitleToLocal(session, serverTitleRaw) {
+    if (!session || !serverTitleRaw) return false;
+    const code = session.meetingCode?.includes('/') ? getMeetingCode(session.meetingCode) : session.meetingCode;
+    const serverTitle = cleanMeetingTitle(serverTitleRaw, code);
+    const localCleaned = cleanMeetingTitle(session.title, code);
+    const localNeedsTitle = !localCleaned || isStaticMeetUiTitle(localCleaned);
+    if (!serverTitle || isStaticMeetUiTitle(serverTitle) || !localNeedsTitle) {
+      return false;
+    }
+    await MeetDB.updateSessionTitle(session.id, serverTitle, { bumpUpdated: false });
+    session.title = serverTitle;
+    if (session.id === state.sessionId) {
+      state.meetingTitle = serverTitle;
+      state.lastSyncedTitle = serverTitle;
+    }
+    return true;
+  }
 
-    backfillInProgress = true;
-    state.lastBackfillAt = Date.now();
-    try {
+  async function pullServerTitles(localSessions) {
+    if (!Array.isArray(localSessions) || !localSessions.length) return 0;
+    const res = await sinkRequest('GET', '/v1/sessions');
+    if (!res.ok || !Array.isArray(res.data?.sessions)) return 0;
+
+    const serverMap = new Map();
+    for (const s of res.data.sessions) {
+      if (s && s.sessionId && s.title) {
+        serverMap.set(s.sessionId, s.title);
+      }
+    }
+
+    let updatedTitles = 0;
+    for (const local of localSessions) {
+      const serverTitleRaw = serverMap.get(local.id);
+      if (serverTitleRaw && await applyServerTitleToLocal(local, serverTitleRaw)) {
+        updatedTitles += 1;
+      }
+    }
+    if (updatedTitles > 0) {
+      state.hudElement?.refreshHistory?.();
+    }
+    return updatedTitles;
+  }
+
+  let activeBackfillPromise = null;
+  async function syncHistoryBackfill({ forceAll = false, manual = false } = {}) {
+    if (activeBackfillPromise) {
+      if (!manual && !forceAll) {
+        return { synced: 0, updatedTitles: 0, skipped: true };
+      }
+      await activeBackfillPromise.catch(() => {});
+    }
+    const cfg = loadSinkConfig();
+    if (!manual && !cfg.enabled) return { synced: 0, updatedTitles: 0, skipped: true };
+
+    const run = (async () => {
+      state.lastBackfillAt = Date.now();
       const allSessions = await MeetDB.listFullSessions();
       const dirty = allSessions.filter(s => (s.lastUpdated || 0) > (s.syncedUpdatedAt || 0));
-      const targets = dirty.length > 0 ? dirty : (forceAll ? allSessions : []);
-
-      if (!targets.length) {
-        if (manual) {
-          const snapshot = snapshotCurrentSession();
-          if (snapshot) {
-            const res = await syncCurrentSessionToSink(state.inCall ? 'live' : 'prejoin', { force: true });
-            return { synced: res?.ok ? 1 : 0, total: 1, res };
-          }
-        }
-        const healthRes = await sinkRequest('GET', '/v1/health');
-        updateHudSinkState();
-        return { synced: 0, total: 0, res: healthRes };
-      }
+      const targets = forceAll ? allSessions : dirty;
 
       let synced = 0;
       let lastRes = null;
-      for (const session of targets) {
-        if (!isValidMeetingCode(session.meetingCode)) continue;
-        const lifecycle = (session.id === state.sessionId && state.inCall) ? 'live' : 'backfill';
-        const res = await enqueueSinkTask(() => syncSessionToSink(session, lifecycle));
-        lastRes = res;
-        if (res.ok) {
-          synced++;
-        } else if (!state.sinkReachable) {
-          break;
+      if (targets.length > 0) {
+        for (const rawSession of targets) {
+          const normalizedCode = rawSession.meetingCode?.includes('/')
+            ? getMeetingCode(rawSession.meetingCode)
+            : rawSession.meetingCode;
+          if (!isValidMeetingCode(normalizedCode)) continue;
+          const session = normalizedCode !== rawSession.meetingCode
+            ? { ...rawSession, meetingCode: normalizedCode }
+            : rawSession;
+          const lifecycle = (session.id === state.sessionId && state.inCall) ? 'live' : 'backfill';
+          const res = await enqueueSinkTask(() => syncSessionToSink(session, lifecycle));
+          lastRes = res;
+          if (res.ok) {
+            synced++;
+          } else if (!state.sinkReachable) {
+            break;
+          }
+        }
+      } else if (manual) {
+        const snapshot = snapshotCurrentSession();
+        if (snapshot) {
+          const res = await syncCurrentSessionToSink(state.inCall ? 'live' : 'prejoin', { force: true });
+          lastRes = res;
+          if (res?.ok) synced = 1;
         }
       }
-      return { synced, total: targets.length, res: lastRes };
+
+      const updatedTitles = (state.sinkReachable !== false) ? await pullServerTitles(allSessions) : 0;
+      if (!targets.length && updatedTitles === 0 && !synced) {
+        const healthRes = await sinkRequest('GET', '/v1/health');
+        lastRes = lastRes || healthRes;
+      }
+      updateHudSinkState();
+      return { synced, updatedTitles, total: targets.length, res: lastRes };
+    })();
+
+    activeBackfillPromise = run;
+    try {
+      return await run;
     } finally {
-      backfillInProgress = false;
+      if (activeBackfillPromise === run) {
+        activeBackfillPromise = null;
+      }
     }
   }
 
@@ -4199,15 +4269,19 @@
         if (e.detail?.announce) {
           hud.showToast(cfg.enabled ? 'Sink settings saved (Auto-sync ON)' : 'Sink settings saved (Auto-sync OFF)');
         }
-        if (cfg.enabled) {
+        if (cfg.enabled && e.detail?.sync !== false) {
           syncHistoryBackfill({ manual: false });
         }
       });
 
       hud.addEventListener('sink-sync-history', async () => {
         const res = await syncHistoryBackfill({ forceAll: true, manual: true });
-        if (res.synced > 0) {
+        if (res.synced > 0 && res.updatedTitles > 0) {
+          hud.showToast(`Synced ${res.synced} session(s) and updated ${res.updatedTitles} title(s)`);
+        } else if (res.synced > 0) {
           hud.showToast(`Synced ${res.synced} session(s) to Obsidian`);
+        } else if (res.updatedTitles > 0) {
+          hud.showToast(`Updated ${res.updatedTitles} meeting title(s) from Obsidian`);
         } else if (state.sinkReachable === false) {
           hud.showToast('meet-sink offline (run: meet-sink service status)');
         } else {

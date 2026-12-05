@@ -21,6 +21,26 @@ export const VALID_LIFECYCLES = new Set([
   'backfill',
 ]);
 
+export const VALID_ENRICH_STAGES = Object.freeze([
+  'calendar',
+  'glossary',
+  'minutes',
+  'link',
+  'summarize',
+]);
+const VALID_ENRICH_STAGE_SET = new Set(VALID_ENRICH_STAGES);
+const VALID_CHATTER_MODES = new Set(['aside', 'omit', 'keep']);
+const ALLOWED_ENRICH_OPTION_KEYS = new Set([
+  'stages',
+  'preset',
+  'instructions',
+  'minutesModel',
+  'summarizeModel',
+  'chatter',
+  'noLink',
+  'allowOverwriteEdited',
+]);
+
 export function sha256Hex(content) {
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 }
@@ -130,7 +150,7 @@ export function sanitizeTitleForFilename(rawTitle, meetingCode = '') {
   return safe;
 }
 
-function toPosixRelPath(fromRootAbs, targetAbs) {
+export function toPosixRelPath(fromRootAbs, targetAbs) {
   return path.relative(fromRootAbs, targetAbs).split(path.sep).join('/');
 }
 
@@ -165,6 +185,7 @@ function renderHumanNote({
   sessionId,
   transcriptLinkTarget,
   summaryLinkTarget,
+  minutesLinkTarget,
 }) {
   const dateStr = formatLocalDate(startTime);
   const startedAt = formatLocalIsoTimestamp(startTime);
@@ -179,6 +200,7 @@ function renderHumanNote({
     `session_id: ${sessionId}`,
     `transcript: "[[${transcriptLinkTarget}]]"`,
     `summary: "[[${summaryLinkTarget}]]"`,
+    `minutes: "[[${minutesLinkTarget}]]"`,
     '---',
     '',
     '## Notes',
@@ -186,6 +208,9 @@ function renderHumanNote({
     '',
     '## Summary',
     `![[${summaryLinkTarget}]]`,
+    '',
+    '> [!note]- Detailed Minutes',
+    `> ![[${minutesLinkTarget}]]`,
     '',
     '> [!abstract]- Raw Transcript',
     `> ![[${transcriptLinkTarget}]]`,
@@ -265,8 +290,11 @@ function renderTranscriptMarkdown({
       const u = utterances[i];
       const ts = u.timestamp || (typeof u.startMs === 'number' ? formatLocalHms(u.startMs) : '00:00:00');
       const sp = u.speaker || 'Speaker';
-      const text = u.text || '';
-      lines.push(`**[${ts}] ${sp}:** ${text}`);
+      const utteranceId = `u${String(i + 1).padStart(3, '0')}`;
+      const text = String(u.text || '')
+        .replace(/\s*\r?\n+\s*/g, ' ')
+        .trim();
+      lines.push(`**[${ts}] ${sp}:** ${text} ^${utteranceId}`);
       if (i < utterances.length - 1) {
         lines.push('');
       }
@@ -299,12 +327,12 @@ function renderTranscriptJson({
   )}\n`;
 }
 
-async function writeFileAtomic(targetPath, content) {
+export async function writeFileAtomic(targetPath, content) {
   const dir = path.dirname(targetPath);
   await fsp.mkdir(dir, { recursive: true });
   const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    await fsp.writeFile(tmpPath, content, 'utf8');
+    await fsp.writeFile(tmpPath, content, typeof content === 'string' ? 'utf8' : undefined);
     await fsp.rename(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -425,6 +453,124 @@ export class SinkNotFoundError extends Error {
   }
 }
 
+export function validateEnrichOptions(raw) {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new SinkValidationError('enrichOptions must be a JSON object');
+  }
+
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_ENRICH_OPTION_KEYS.has(key)) {
+      throw new SinkValidationError(`Unknown enrichOptions field "${key}"`);
+    }
+  }
+
+  const normalized = {};
+
+  if (raw.stages !== undefined && raw.stages !== null) {
+    if (!Array.isArray(raw.stages) || raw.stages.length === 0) {
+      throw new SinkValidationError('enrichOptions.stages must be a non-empty array');
+    }
+    const seen = new Set();
+    const stages = [];
+    for (const item of raw.stages) {
+      if (typeof item !== 'string') {
+        throw new SinkValidationError('enrichOptions.stages entries must be strings');
+      }
+      const trimmed = item.trim();
+      if (!VALID_ENRICH_STAGE_SET.has(trimmed)) {
+        throw new SinkValidationError(`Invalid enrichOptions.stages value: "${item}"`);
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        stages.push(trimmed);
+      }
+    }
+    normalized.stages = stages;
+  }
+
+  if (raw.preset !== undefined && raw.preset !== null) {
+    if (typeof raw.preset !== 'string') {
+      throw new SinkValidationError('enrichOptions.preset must be a string');
+    }
+    const preset = raw.preset.trim();
+    if (preset) {
+      if (preset.length > 64 || !/^[A-Za-z0-9._-]+$/.test(preset)) {
+        throw new SinkValidationError(`Invalid enrichOptions.preset: "${raw.preset}"`);
+      }
+      normalized.preset = preset;
+    }
+  }
+
+  if (raw.instructions !== undefined && raw.instructions !== null) {
+    if (typeof raw.instructions !== 'string') {
+      throw new SinkValidationError('enrichOptions.instructions must be a string');
+    }
+    if (raw.instructions.includes('\0')) {
+      throw new SinkValidationError('enrichOptions.instructions contains invalid NUL byte');
+    }
+    const instructions = raw.instructions.trim();
+    if (instructions.length > 8192) {
+      throw new SinkValidationError('enrichOptions.instructions exceeds 8192 characters');
+    }
+    if (instructions) {
+      normalized.instructions = instructions;
+    }
+  }
+
+  for (const field of ['minutesModel', 'summarizeModel']) {
+    if (raw[field] !== undefined && raw[field] !== null) {
+      if (typeof raw[field] !== 'string') {
+        throw new SinkValidationError(`enrichOptions.${field} must be a string`);
+      }
+      const val = raw[field].trim();
+      if (val) {
+        if (val.length > 200 || !/^[A-Za-z0-9._:/-]+$/.test(val)) {
+          throw new SinkValidationError(`Invalid enrichOptions.${field}: "${raw[field]}"`);
+        }
+        normalized[field] = val;
+      }
+    }
+  }
+
+  if (raw.chatter !== undefined && raw.chatter !== null) {
+    if (typeof raw.chatter !== 'string') {
+      throw new SinkValidationError('enrichOptions.chatter must be a string');
+    }
+    const chatter = raw.chatter.trim();
+    if (chatter) {
+      if (!VALID_CHATTER_MODES.has(chatter)) {
+        throw new SinkValidationError(
+          `Invalid enrichOptions.chatter: "${raw.chatter}". Expected aside, omit, or keep`,
+        );
+      }
+      normalized.chatter = chatter;
+    }
+  }
+
+  if (raw.noLink !== undefined && raw.noLink !== null) {
+    if (typeof raw.noLink !== 'boolean') {
+      throw new SinkValidationError('enrichOptions.noLink must be a boolean');
+    }
+    if (raw.noLink) {
+      normalized.noLink = true;
+    }
+  }
+
+  if (raw.allowOverwriteEdited !== undefined && raw.allowOverwriteEdited !== null) {
+    if (typeof raw.allowOverwriteEdited !== 'boolean') {
+      throw new SinkValidationError('enrichOptions.allowOverwriteEdited must be a boolean');
+    }
+    if (raw.allowOverwriteEdited) {
+      normalized.allowOverwriteEdited = true;
+    }
+  }
+
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
 export class SinkEngine {
   constructor({
     config,
@@ -489,16 +635,34 @@ export class SinkEngine {
         await fsp.mkdir(paths.artifactsDirAbs, { recursive: true });
 
         const raw = await readFileIfExists(this.stateFilePath);
+        let clearedStaleRerun = false;
         if (raw && raw.trim()) {
           const parsed = JSON.parse(raw);
           const sessionMap = parsed && typeof parsed === 'object' ? parsed.sessions : null;
           if (sessionMap && typeof sessionMap === 'object') {
             for (const [id, rec] of Object.entries(sessionMap)) {
               if (rec && typeof rec === 'object') {
-                this.sessions.set(id, { ...rec });
+                if (
+                  rec.pendingRerun ||
+                  rec.pendingManualRerun ||
+                  rec.pendingRerunCmd ||
+                  rec.pendingRerunOptions
+                ) {
+                  clearedStaleRerun = true;
+                }
+                this.sessions.set(id, {
+                  ...rec,
+                  pendingRerun: false,
+                  pendingManualRerun: false,
+                  pendingRerunCmd: '',
+                  pendingRerunOptions: null,
+                });
               }
             }
           }
+        }
+        if (clearedStaleRerun) {
+          await this._persistState();
         }
         this._initialized = true;
       })();
@@ -519,7 +683,41 @@ export class SinkEngine {
     await writeFileAtomic(this.stateFilePath, `${JSON.stringify(payload, null, 2)}\n`);
   }
 
+  _deriveArtifactPaths(record) {
+    const paths = this._ensurePaths();
+    const minutesAbsPath =
+      record.minutesAbsPath || path.join(paths.artifactsDirAbs, `${record.sessionId}-minutes.md`);
+    const minutesRelPath =
+      record.minutesRelPath || toPosixRelPath(paths.obsidianRootAbs, minutesAbsPath);
+    const minutesJsonAbsPath =
+      record.minutesJsonAbsPath ||
+      path.join(paths.artifactsDirAbs, `${record.sessionId}-minutes.json`);
+    const linksJsonAbsPath =
+      record.linksJsonAbsPath || path.join(paths.artifactsDirAbs, `${record.sessionId}-links.json`);
+    return {
+      minutesAbsPath,
+      minutesRelPath,
+      minutesJsonAbsPath,
+      linksJsonAbsPath,
+    };
+  }
+
+  async _readEnrichState(sessionId) {
+    if (!isValidSessionId(sessionId)) return null;
+    const paths = this._ensurePaths();
+    const enrichPath = path.join(paths.artifactsDirAbs, '.enrich', `${sessionId}.json`);
+    try {
+      const raw = await fsp.readFile(enrichPath, 'utf8');
+      if (!raw || !raw.trim()) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   _toSessionSummary(record) {
+    const derived = this._deriveArtifactPaths(record);
     return {
       sessionId: record.sessionId,
       meetingCode: record.meetingCode,
@@ -535,34 +733,74 @@ export class SinkEngine {
       noteRelPath: record.noteRelPath,
       transcriptRelPath: record.transcriptRelPath,
       summaryRelPath: record.summaryRelPath,
+      minutesRelPath: derived.minutesRelPath,
     };
   }
 
   _toDetailedSession(record) {
+    const derived = this._deriveArtifactPaths(record);
     return {
       ...this._toSessionSummary(record),
       noteAbsPath: record.noteAbsPath,
       transcriptMdAbsPath: record.transcriptMdAbsPath,
       transcriptJsonAbsPath: record.transcriptJsonAbsPath,
       summaryAbsPath: record.summaryAbsPath,
+      minutesAbsPath: derived.minutesAbsPath,
+      minutesJsonAbsPath: derived.minutesJsonAbsPath,
+      linksJsonAbsPath: derived.linksJsonAbsPath,
       hookRunning: this._runningHooks.has(record.sessionId),
       pendingRerun: Boolean(record.pendingRerun),
+      pendingRerunOptions: record.pendingRerunOptions ? { ...record.pendingRerunOptions } : null,
     };
   }
 
-  _buildHookEnv(record) {
+  _buildHookEnv(record, enrichOptions = null) {
     const paths = this._ensurePaths();
-    return {
+    const derived = this._deriveArtifactPaths(record);
+    const env = {
       MEET_SESSION_ID: record.sessionId,
       MEET_CODE: record.meetingCode,
       MEET_TITLE: record.title,
       MEET_VAULT_DIR: paths.vaultDirAbs,
       MEET_OBSIDIAN_ROOT: paths.obsidianRootAbs,
+      MEET_ARTIFACTS_DIR: paths.artifactsDirAbs,
       MEET_NOTE_PATH: record.noteAbsPath,
       MEET_TRANSCRIPT_PATH: record.transcriptMdAbsPath,
       MEET_TRANSCRIPT_JSON_PATH: record.transcriptJsonAbsPath,
       MEET_SUMMARY_PATH: record.summaryAbsPath,
+      MEET_MINUTES_PATH: derived.minutesAbsPath,
+      MEET_MINUTES_JSON_PATH: derived.minutesJsonAbsPath,
+      MEET_LINKS_JSON_PATH: derived.linksJsonAbsPath,
     };
+
+    if (enrichOptions && typeof enrichOptions === 'object') {
+      if (Array.isArray(enrichOptions.stages) && enrichOptions.stages.length > 0) {
+        env.MEET_ENRICH_STAGES = enrichOptions.stages.join(',');
+      }
+      if (typeof enrichOptions.preset === 'string' && enrichOptions.preset) {
+        env.MEET_ENRICH_PRESET = enrichOptions.preset;
+      }
+      if (typeof enrichOptions.instructions === 'string' && enrichOptions.instructions) {
+        env.MEET_ENRICH_INSTRUCTIONS = enrichOptions.instructions;
+      }
+      if (typeof enrichOptions.minutesModel === 'string' && enrichOptions.minutesModel) {
+        env.MEET_ENRICH_MINUTES_MODEL = enrichOptions.minutesModel;
+      }
+      if (typeof enrichOptions.summarizeModel === 'string' && enrichOptions.summarizeModel) {
+        env.MEET_ENRICH_SUMMARIZE_MODEL = enrichOptions.summarizeModel;
+      }
+      if (typeof enrichOptions.chatter === 'string' && enrichOptions.chatter) {
+        env.MEET_ENRICH_CHATTER = enrichOptions.chatter;
+      }
+      if (enrichOptions.noLink === true) {
+        env.MEET_ENRICH_NO_LINK = '1';
+      }
+      if (enrichOptions.allowOverwriteEdited === true) {
+        env.MEET_ENRICH_ALLOW_OVERWRITE_EDITED = '1';
+      }
+    }
+
+    return env;
   }
 
   async _loadUtterancesForRecord(record) {
@@ -717,9 +955,13 @@ export class SinkEngine {
       const transcriptMdAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-transcript.md`);
       const transcriptJsonAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-transcript.json`);
       const summaryAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-summary.md`);
+      const minutesAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-minutes.md`);
+      const minutesJsonAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-minutes.json`);
+      const linksJsonAbsPath = path.join(paths.artifactsDirAbs, `${sessionId}-links.json`);
 
       const transcriptLinkTarget = toVaultLinkTarget(paths.obsidianRootAbs, transcriptMdAbsPath);
       const summaryLinkTarget = toVaultLinkTarget(paths.obsidianRootAbs, summaryAbsPath);
+      const minutesLinkTarget = toVaultLinkTarget(paths.obsidianRootAbs, minutesAbsPath);
 
       const noteContent = renderHumanNote({
         title: displayTitle,
@@ -728,6 +970,7 @@ export class SinkEngine {
         sessionId,
         transcriptLinkTarget,
         summaryLinkTarget,
+        minutesLinkTarget,
       });
 
       const noteAbsPath = await writeExclusiveNote(paths.meetingsDirAbs, {
@@ -755,6 +998,7 @@ export class SinkEngine {
         pendingRerun: false,
         pendingManualRerun: false,
         pendingRerunCmd: '',
+        pendingRerunOptions: null,
         stubSha256: sha256Hex(noteContent),
         summaryPlaceholderSha256: '',
         noteAbsPath,
@@ -764,6 +1008,10 @@ export class SinkEngine {
         transcriptJsonAbsPath,
         summaryAbsPath,
         summaryRelPath: toPosixRelPath(paths.obsidianRootAbs, summaryAbsPath),
+        minutesAbsPath,
+        minutesRelPath: toPosixRelPath(paths.obsidianRootAbs, minutesAbsPath),
+        minutesJsonAbsPath,
+        linksJsonAbsPath,
       };
 
       await this._ensureSummaryArtifact(record);
@@ -789,6 +1037,7 @@ export class SinkEngine {
         ) {
           const currentDisk = await readFileIfExists(record.noteAbsPath);
           if (currentDisk !== null && sha256Hex(currentDisk) === record.stubSha256) {
+            const derived = this._deriveArtifactPaths(record);
             const transcriptLinkTarget = toVaultLinkTarget(
               paths.obsidianRootAbs,
               record.transcriptMdAbsPath,
@@ -797,6 +1046,10 @@ export class SinkEngine {
               paths.obsidianRootAbs,
               record.summaryAbsPath,
             );
+            const minutesLinkTarget = toVaultLinkTarget(
+              paths.obsidianRootAbs,
+              derived.minutesAbsPath,
+            );
             const updatedNoteContent = renderHumanNote({
               title: cleanedTitle,
               startTime: record.startTime,
@@ -804,6 +1057,7 @@ export class SinkEngine {
               sessionId: record.sessionId,
               transcriptLinkTarget,
               summaryLinkTarget,
+              minutesLinkTarget,
             });
             const newSafeTitle = sanitizeTitleForFilename(cleanedTitle, record.meetingCode);
             const newNoteAbsPath = await writeExclusiveNote(paths.meetingsDirAbs, {
@@ -916,19 +1170,25 @@ export class SinkEngine {
 
     if (this._runningHooks.has(record.sessionId)) {
       record.pendingRerun = true;
-      record.pendingRerunCmd = cmd;
+      if (record.pendingManualRerun && record.pendingRerunOptions) {
+        const widened = { ...record.pendingRerunOptions, stages: [...VALID_ENRICH_STAGES] };
+        delete widened.allowOverwriteEdited;
+        record.pendingRerunOptions = widened;
+      }
+      record.pendingRerunCmd =
+        record.pendingManualRerun && record.pendingRerunCmd ? record.pendingRerunCmd : cmd;
       return null;
     }
 
     return this._prepareHookLaunch(record, cmd);
   }
 
-  _prepareHookLaunch(record, cmd) {
+  _prepareHookLaunch(record, cmd, enrichOptions = null) {
     const paths = this._ensurePaths();
     return {
       sessionId: record.sessionId,
       command: cmd,
-      env: this._buildHookEnv(record),
+      env: this._buildHookEnv(record, enrichOptions),
       cwd: paths.vaultDirAbs,
     };
   }
@@ -952,7 +1212,6 @@ export class SinkEngine {
         );
         return { code: 1, error: err };
       } finally {
-        let nextJob = null;
         await this._withLock(async () => {
           this._runningHooks.delete(sessionId);
           const rec = this.sessions.get(sessionId);
@@ -961,18 +1220,18 @@ export class SinkEngine {
             (rec.pendingManualRerun || (rec.status === 'ended' && rec.pendingRerun))
           ) {
             const rerunCmd = (rec.pendingRerunCmd || this.config.onSessionEndCommand || '').trim();
+            const rerunOptions = rec.pendingRerunOptions ? { ...rec.pendingRerunOptions } : null;
             rec.pendingRerun = false;
             rec.pendingManualRerun = false;
             rec.pendingRerunCmd = '';
+            rec.pendingRerunOptions = null;
             await this._persistState();
             if (rerunCmd) {
-              nextJob = this._prepareHookLaunch(rec, rerunCmd);
+              const nextJob = this._prepareHookLaunch(rec, rerunCmd, rerunOptions);
+              this._launchHookDetached(nextJob);
             }
           }
         });
-        if (nextJob) {
-          this._launchHookDetached(nextJob);
-        }
       }
     })();
 
@@ -1068,11 +1327,12 @@ export class SinkEngine {
     return finalizedIds;
   }
 
-  async runSessionHook(sessionId, { cmd, dryRun = false, wait = false } = {}) {
+  async runSessionHook(sessionId, { cmd, dryRun = false, wait = false, enrichOptions } = {}) {
     await this.init();
     if (!isValidSessionId(sessionId)) {
       throw new SinkValidationError(`Invalid sessionId: "${sessionId}"`);
     }
+    const normalizedEnrichOptions = validateEnrichOptions(enrichOptions);
 
     const plan = await this._withLock(async () => {
       const record = this.sessions.get(sessionId);
@@ -1091,7 +1351,8 @@ export class SinkEngine {
             queued: false,
             dryRun: true,
             command,
-            env: this._buildHookEnv(record),
+            enrichOptions: normalizedEnrichOptions,
+            env: this._buildHookEnv(record, normalizedEnrichOptions),
             reason: command ? 'dry_run' : 'dry_run_no_command',
           },
         };
@@ -1110,9 +1371,16 @@ export class SinkEngine {
       }
 
       if (this._runningHooks.has(sessionId)) {
+        const hadAutoPendingRerun = Boolean(record.pendingRerun && !record.pendingManualRerun);
         record.pendingRerun = true;
         record.pendingManualRerun = true;
         record.pendingRerunCmd = command;
+        record.pendingRerunOptions = hadAutoPendingRerun
+          ? {
+              ...normalizedEnrichOptions,
+              stages: [...VALID_ENRICH_STAGES],
+            }
+          : normalizedEnrichOptions;
         await this._persistState();
         return {
           status: 'queued',
@@ -1120,6 +1388,7 @@ export class SinkEngine {
             ok: true,
             triggered: false,
             queued: true,
+            enrichOptions: record.pendingRerunOptions,
             reason: 'queued_after_inflight_hook',
           },
         };
@@ -1127,7 +1396,7 @@ export class SinkEngine {
 
       return {
         status: 'launch',
-        hookJob: this._prepareHookLaunch(record, command),
+        hookJob: this._prepareHookLaunch(record, command, normalizedEnrichOptions),
       };
     });
 
@@ -1158,6 +1427,156 @@ export class SinkEngine {
     };
   }
 
+  async backfillTranscriptBlockIds({ dryRun = false } = {}) {
+    await this.init();
+    return await this._withLock(async () => {
+      const paths = this._ensurePaths();
+      const results = [];
+      let updated = 0;
+      let unchanged = 0;
+      let skipped = 0;
+
+      const targets = new Map();
+      for (const rec of this.sessions.values()) {
+        targets.set(rec.sessionId, {
+          sessionId: rec.sessionId,
+          record: rec,
+          transcriptJsonAbsPath:
+            rec.transcriptJsonAbsPath ||
+            path.join(paths.artifactsDirAbs, `${rec.sessionId}-transcript.json`),
+          transcriptMdAbsPath:
+            rec.transcriptMdAbsPath ||
+            path.join(paths.artifactsDirAbs, `${rec.sessionId}-transcript.md`),
+        });
+      }
+
+      let entries = [];
+      try {
+        entries = await fsp.readdir(paths.artifactsDirAbs, { withFileTypes: true });
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const m = /^(.+)-transcript\.json$/.exec(entry.name);
+        if (!m) continue;
+        const sid = m[1];
+        if (!isValidSessionId(sid) || targets.has(sid)) continue;
+        targets.set(sid, {
+          sessionId: sid,
+          record: null,
+          transcriptJsonAbsPath: path.join(paths.artifactsDirAbs, entry.name),
+          transcriptMdAbsPath: path.join(paths.artifactsDirAbs, `${sid}-transcript.md`),
+        });
+      }
+
+      for (const target of targets.values()) {
+        const rawJson = await readFileIfExists(target.transcriptJsonAbsPath);
+        if (rawJson === null) {
+          skipped += 1;
+          results.push({
+            sessionId: target.sessionId,
+            status: 'skipped',
+            reason: 'missing_transcript_json',
+            transcriptMdAbsPath: target.transcriptMdAbsPath,
+          });
+          continue;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch {
+          skipped += 1;
+          results.push({
+            sessionId: target.sessionId,
+            status: 'skipped',
+            reason: 'invalid_transcript_json',
+            transcriptMdAbsPath: target.transcriptMdAbsPath,
+          });
+          continue;
+        }
+
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.utterances)) {
+          skipped += 1;
+          results.push({
+            sessionId: target.sessionId,
+            status: 'skipped',
+            reason: 'invalid_transcript_payload',
+            transcriptMdAbsPath: target.transcriptMdAbsPath,
+          });
+          continue;
+        }
+
+        const inferred = inferCodeAndStartFromSessionId(target.sessionId, this.now());
+        const sessionId =
+          typeof parsed.sessionId === 'string' && parsed.sessionId
+            ? parsed.sessionId
+            : target.sessionId;
+        const meetingCode =
+          (typeof parsed.meetingCode === 'string' && parsed.meetingCode.trim()) ||
+          target.record?.meetingCode ||
+          inferred.meetingCode;
+        const startTime =
+          typeof parsed.startTime === 'number' && Number.isFinite(parsed.startTime)
+            ? parsed.startTime
+            : target.record?.startTime || inferred.startTime;
+        const lastUpdated =
+          typeof parsed.lastUpdated === 'number' && Number.isFinite(parsed.lastUpdated)
+            ? parsed.lastUpdated
+            : target.record?.syncedUpdatedAt || startTime;
+        const title =
+          typeof parsed.title === 'string' && parsed.title.trim()
+            ? parsed.title.trim()
+            : target.record?.title || meetingCode || 'Google Meet';
+
+        const utterances = parsed.utterances.map(normalizeUtterance).filter(Boolean);
+        const nextMd = renderTranscriptMarkdown({
+          sessionId,
+          meetingCode,
+          title,
+          startTime,
+          lastUpdated,
+          utterances,
+        });
+
+        const existingMd = await readFileIfExists(target.transcriptMdAbsPath);
+        if (existingMd === nextMd) {
+          unchanged += 1;
+          results.push({
+            sessionId,
+            status: 'unchanged',
+            utteranceCount: utterances.length,
+            transcriptMdAbsPath: target.transcriptMdAbsPath,
+          });
+          continue;
+        }
+
+        if (!dryRun) {
+          await writeFileAtomic(target.transcriptMdAbsPath, nextMd);
+        }
+        updated += 1;
+        results.push({
+          sessionId,
+          status: dryRun ? 'would_update' : 'updated',
+          utteranceCount: utterances.length,
+          transcriptMdAbsPath: target.transcriptMdAbsPath,
+        });
+      }
+
+      return {
+        ok: true,
+        dryRun: Boolean(dryRun),
+        total: targets.size,
+        updated,
+        unchanged,
+        skipped,
+        results,
+      };
+    });
+  }
+
   async waitForHooks() {
     while (this._runningHooks.size > 0) {
       await Promise.allSettled(this._runningHooks.values());
@@ -1166,7 +1585,16 @@ export class SinkEngine {
 
   async listSessions() {
     await this.init();
-    const list = Array.from(this.sessions.values()).map((r) => this._toDetailedSession(r));
+    const records = Array.from(this.sessions.values());
+    const list = await Promise.all(
+      records.map(async (r) => {
+        const enrichment = await this._readEnrichState(r.sessionId);
+        return {
+          ...this._toDetailedSession(r),
+          enrichment,
+        };
+      }),
+    );
     list.sort((a, b) => (b.syncedUpdatedAt || b.startTime || 0) - (a.syncedUpdatedAt || a.startTime || 0));
     return list;
   }
@@ -1174,7 +1602,12 @@ export class SinkEngine {
   async getSession(sessionId) {
     await this.init();
     const rec = this.sessions.get(sessionId);
-    return rec ? this._toDetailedSession(rec) : null;
+    if (!rec) return null;
+    const enrichment = await this._readEnrichState(sessionId);
+    return {
+      ...this._toDetailedSession(rec),
+      enrichment,
+    };
   }
 
   async getStats() {

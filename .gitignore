@@ -4,3 +4,4 @@ Thumbs.db
 .vscode/
 .idea/
 node_modules/
+packages/*/dist/

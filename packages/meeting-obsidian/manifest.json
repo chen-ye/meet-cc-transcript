@@ -1,0 +1,9 @@
+{
+  "id": "meeting-enrich",
+  "name": "Meeting Enrich",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Local meeting transcript enrichment controls, live progress, and glossary teaching for meet-sink.",
+  "author": "meet-transcript",
+  "isDesktopOnly": true
+}

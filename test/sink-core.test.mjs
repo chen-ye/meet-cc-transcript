@@ -646,4 +646,352 @@ describe('sink/core SinkEngine 3-file contract and lifecycle', () => {
       originalSha,
     );
   });
+
+  it('renders ^u### block IDs with collapsed blank lines and includes minutes link in human notes', async () => {
+    const subVault = path.join(vaultDir, 'Work');
+    await fsp.mkdir(subVault, { recursive: true });
+    const engine = makeEngine({ config: { vaultDir: subVault } });
+    const sid = 'blk-test_1762984812000';
+
+    const created = await engine.upsertSession(sid, {
+      meetingCode: 'blk-test',
+      title: 'Google Meet',
+      startTime: fakeNow,
+      lifecycle: 'live',
+      utterances: [
+        {
+          speaker: 'Alice Smith',
+          timestamp: '14:00:10',
+          text: 'First line\n\nSecond paragraph\r\n   \r\nThird paragraph',
+        },
+        {
+          speaker: 'Bob Jones',
+          timestamp: '14:00:20',
+          text: 'Single line reply.',
+        },
+      ],
+    });
+
+    const initialNote = await fsp.readFile(path.join(vaultDir, created.noteRelPath), 'utf8');
+    assert.ok(
+      initialNote.includes(`minutes: "[[Work/Meetings/_artifacts/${sid}-minutes]]"`),
+    );
+    assert.ok(
+      initialNote.includes(
+        `\n## Summary\n![[Work/Meetings/_artifacts/${sid}-summary]]\n\n> [!note]- Detailed Minutes\n> ![[Work/Meetings/_artifacts/${sid}-minutes]]\n\n> [!abstract]- Raw Transcript\n`,
+      ),
+    );
+
+    // Hydrate generic title -> re-rendered note must keep minutes link & callout
+    const hydrated = await engine.upsertSession(sid, {
+      meetingCode: 'blk-test',
+      title: 'Block ID Sync',
+      startTime: fakeNow,
+      lifecycle: 'live',
+    });
+    assert.equal(hydrated.titleHydrated, true);
+    const hydratedNote = await fsp.readFile(path.join(vaultDir, hydrated.noteRelPath), 'utf8');
+    assert.ok(
+      hydratedNote.includes(`minutes: "[[Work/Meetings/_artifacts/${sid}-minutes]]"`),
+    );
+    assert.ok(
+      hydratedNote.includes(
+        `> [!note]- Detailed Minutes\n> ![[Work/Meetings/_artifacts/${sid}-minutes]]`,
+      ),
+    );
+
+    const transcriptMd = await fsp.readFile(path.join(vaultDir, hydrated.transcriptRelPath), 'utf8');
+    assert.ok(
+      transcriptMd.includes(
+        '**[14:00:10] Alice Smith:** First line Second paragraph Third paragraph ^u001',
+      ),
+    );
+    assert.ok(transcriptMd.includes('**[14:00:20] Bob Jones:** Single line reply. ^u002'));
+  });
+
+  it('computes fallback minutes/links paths for legacy state, clears stale rerun flags on init, and loads async .enrich state', async () => {
+    const artifactsDir = path.join(vaultDir, 'Meetings', '_artifacts');
+    const meetingsDir = path.join(vaultDir, 'Meetings');
+    await fsp.mkdir(artifactsDir, { recursive: true });
+    await fsp.mkdir(meetingsDir, { recursive: true });
+
+    const sid = 'legacy-111_1762984812000';
+    const noteAbs = path.join(meetingsDir, '2025-11-12 1400 Legacy Call.md');
+    await fsp.writeFile(noteAbs, '# Legacy Note\n', 'utf8');
+
+    const legacyState = {
+      version: 1,
+      sessions: {
+        [sid]: {
+          sessionId: sid,
+          meetingCode: 'legacy-111',
+          title: 'Legacy Call',
+          startTime: fakeNow,
+          syncedUpdatedAt: fakeNow + 5000,
+          status: 'ended',
+          utteranceCount: 1,
+          pendingRerun: true,
+          pendingManualRerun: true,
+          pendingRerunCmd: 'echo stale',
+          pendingRerunOptions: { stages: ['summarize'] },
+          noteAbsPath: noteAbs,
+          noteRelPath: 'Meetings/2025-11-12 1400 Legacy Call.md',
+          transcriptMdAbsPath: path.join(artifactsDir, `${sid}-transcript.md`),
+          transcriptRelPath: `Meetings/_artifacts/${sid}-transcript.md`,
+          transcriptJsonAbsPath: path.join(artifactsDir, `${sid}-transcript.json`),
+          summaryAbsPath: path.join(artifactsDir, `${sid}-summary.md`),
+          summaryRelPath: `Meetings/_artifacts/${sid}-summary.md`,
+        },
+      },
+    };
+    await fsp.writeFile(path.join(artifactsDir, '.state.json'), JSON.stringify(legacyState), 'utf8');
+
+    const enrichDir = path.join(artifactsDir, '.enrich');
+    await fsp.mkdir(enrichDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(enrichDir, `${sid}.json`),
+      JSON.stringify({ status: 'running', stage: 'minutes', progress: 0.5 }),
+      'utf8',
+    );
+
+    const engine = makeEngine();
+    const detail = await engine.getSession(sid);
+    assert.equal(detail.minutesRelPath, `Meetings/_artifacts/${sid}-minutes.md`);
+    assert.equal(detail.minutesAbsPath, path.join(artifactsDir, `${sid}-minutes.md`));
+    assert.equal(detail.minutesJsonAbsPath, path.join(artifactsDir, `${sid}-minutes.json`));
+    assert.equal(detail.linksJsonAbsPath, path.join(artifactsDir, `${sid}-links.json`));
+    assert.equal(detail.pendingRerun, false);
+    assert.equal(detail.pendingRerunOptions, null);
+    assert.deepEqual(detail.enrichment, { status: 'running', stage: 'minutes', progress: 0.5 });
+
+    const list = await engine.listSessions();
+    assert.equal(list.length, 1);
+    assert.deepEqual(list[0].enrichment, { status: 'running', stage: 'minutes', progress: 0.5 });
+
+    // Corrupt .enrich JSON is non-fatal
+    await fsp.writeFile(path.join(enrichDir, `${sid}.json`), '{broken-json', 'utf8');
+    const detailCorrupt = await engine.getSession(sid);
+    assert.equal(detailCorrupt.enrichment, null);
+  });
+
+  it('backfills ^u### transcript block IDs deterministically from canonical transcript JSON', async () => {
+    const engine = makeEngine();
+    const sid = 'bf-111_1762984812000';
+    const created = await engine.upsertSession(sid, {
+      meetingCode: 'bf-111',
+      title: 'Backfill Target',
+      startTime: fakeNow,
+      lifecycle: 'backfill',
+      utterances: [
+        { speaker: 'Alice', timestamp: '14:00:10', text: 'First line' },
+        { speaker: 'Bob', timestamp: '14:00:20', text: 'Second\n\nline' },
+      ],
+    });
+
+    const noteAbs = path.join(vaultDir, created.noteRelPath);
+    const noteBefore = await fsp.readFile(noteAbs, 'utf8');
+    const transcriptAbs = path.join(vaultDir, created.transcriptRelPath);
+
+    // Overwrite transcript.md with legacy format lacking ^u###
+    await fsp.writeFile(
+      transcriptAbs,
+      '---\nsession_id: bf-111_1762984812000\n---\n\n**[14:00:10] Alice:** First line\n\n**[14:00:20] Bob:** Second\n\nline\n',
+      'utf8',
+    );
+
+    const dry = await engine.backfillTranscriptBlockIds({ dryRun: true });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.updated, 1);
+    assert.equal(dry.unchanged, 0);
+    assert.ok(!(await fsp.readFile(transcriptAbs, 'utf8')).includes('^u001'));
+
+    const applied = await engine.backfillTranscriptBlockIds({ dryRun: false });
+    assert.equal(applied.dryRun, false);
+    assert.equal(applied.updated, 1);
+    const afterMd = await fsp.readFile(transcriptAbs, 'utf8');
+    assert.ok(afterMd.includes('**[14:00:10] Alice:** First line ^u001'));
+    assert.ok(afterMd.includes('**[14:00:20] Bob:** Second line ^u002'));
+    assert.equal(await fsp.readFile(noteAbs, 'utf8'), noteBefore);
+
+    // Second run is idempotent
+    const second = await engine.backfillTranscriptBlockIds({ dryRun: false });
+    assert.equal(second.updated, 0);
+    assert.equal(second.unchanged, 1);
+  });
+
+  it('validates enrichOptions, injects MEET_ENRICH_* env, preserves pendingRerunOptions, and widens on rejoin', async () => {
+    const runResolvers = [];
+    const engine = makeEngine({
+      config: { graceSeconds: 0, onSessionEndCommand: 'enrich-hook' },
+      spawnHook: async (job) => {
+        hookCalls.push(job);
+        await new Promise((resolve) => {
+          runResolvers.push(resolve);
+        });
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      },
+    });
+
+    const sid = 'enrich-opt_1762984812000';
+    await engine.upsertSession(sid, {
+      meetingCode: 'enrich-opt',
+      title: 'Enrich Options Call',
+      startTime: fakeNow,
+      lifecycle: 'live',
+      utterances: [{ speaker: 'Alice', text: 'Initial utterance', timestamp: '14:00:10' }],
+    });
+
+    // Rejects invalid enrichOptions
+    await assert.rejects(
+      () => engine.runSessionHook(sid, { dryRun: true, enrichOptions: { stages: ['bad_stage'] } }),
+      (err) => err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => engine.runSessionHook(sid, { dryRun: true, enrichOptions: { chatter: 'loud' } }),
+      (err) => err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => engine.runSessionHook(sid, { dryRun: true, enrichOptions: { minutesModel: 'bad;cmd' } }),
+      (err) => err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => engine.runSessionHook(sid, { dryRun: true, enrichOptions: { extraKey: true } }),
+      (err) => err.statusCode === 400,
+    );
+
+    // Dry run injects sanitized MEET_ENRICH_* env vars
+    const dry = await engine.runSessionHook(sid, {
+      dryRun: true,
+      enrichOptions: {
+        stages: ['link', 'summarize'],
+        preset: 'standup',
+        instructions: 'Keep bullets concise',
+        minutesModel: 'apple:system',
+        summarizeModel: 'local:default',
+        chatter: 'omit',
+        noLink: true,
+        allowOverwriteEdited: true,
+      },
+    });
+    assert.equal(dry.env.MEET_ENRICH_STAGES, 'link,summarize');
+    assert.equal(dry.env.MEET_ENRICH_PRESET, 'standup');
+    assert.equal(dry.env.MEET_ENRICH_INSTRUCTIONS, 'Keep bullets concise');
+    assert.equal(dry.env.MEET_ENRICH_MINUTES_MODEL, 'apple:system');
+    assert.equal(dry.env.MEET_ENRICH_SUMMARIZE_MODEL, 'local:default');
+    assert.equal(dry.env.MEET_ENRICH_CHATTER, 'omit');
+    assert.equal(dry.env.MEET_ENRICH_NO_LINK, '1');
+    assert.equal(dry.env.MEET_ENRICH_ALLOW_OVERWRITE_EDITED, '1');
+
+    // Start Hook #1 by ending call
+    await engine.upsertSession(sid, { lifecycle: 'left_call' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hookCalls.length, 1);
+
+    // Queue manual fast rerun while Hook #1 is active
+    const queued = await engine.runSessionHook(sid, {
+      enrichOptions: {
+        stages: ['summarize'],
+        preset: '1on1',
+        allowOverwriteEdited: true,
+      },
+    });
+    assert.equal(queued.queued, true);
+    let detail = await engine.getSession(sid);
+    assert.deepEqual(detail.pendingRerunOptions, {
+      stages: ['summarize'],
+      preset: '1on1',
+      allowOverwriteEdited: true,
+    });
+
+    // Rejoin call and end again while Hook #1 is STILL active -> widens stages & clears allowOverwriteEdited
+    await engine.upsertSession(sid, {
+      lifecycle: 'live',
+      utterances: [
+        { speaker: 'Alice', text: 'Initial utterance', timestamp: '14:00:10' },
+        { speaker: 'Alice', text: 'Rejoin utterance', timestamp: '14:05:10' },
+      ],
+    });
+    await engine.upsertSession(sid, { lifecycle: 'left_call' });
+
+    detail = await engine.getSession(sid);
+    assert.deepEqual(detail.pendingRerunOptions, {
+      stages: ['calendar', 'glossary', 'minutes', 'link', 'summarize'],
+      preset: '1on1',
+    });
+
+    // Finish Hook #1 -> Hook #2 runs with widened stages and WITHOUT MEET_ENRICH_ALLOW_OVERWRITE_EDITED
+    runResolvers[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hookCalls.length, 2);
+    assert.equal(
+      hookCalls[1].env.MEET_ENRICH_STAGES,
+      'calendar,glossary,minutes,link,summarize',
+    );
+    assert.equal(hookCalls[1].env.MEET_ENRICH_PRESET, '1on1');
+    assert.equal(hookCalls[1].env.MEET_ENRICH_ALLOW_OVERWRITE_EDITED, undefined);
+
+    runResolvers[1]();
+    await engine.waitForHooks();
+  });
+
+  it('launches chained rerun inside _withLock (no false/false gap) and preserves full stages when manual runSessionHook queues over auto-rejoin', async () => {
+    const runResolvers = [];
+    const engine = makeEngine({
+      config: { graceSeconds: 0, onSessionEndCommand: 'enrich-hook' },
+      spawnHook: async (job) => {
+        hookCalls.push(job);
+        await new Promise((resolve) => {
+          runResolvers.push(resolve);
+        });
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      },
+    });
+
+    const sid = 'auto-then-manual_1762984812000';
+    await engine.upsertSession(sid, {
+      meetingCode: 'auto-then-manual',
+      title: 'Auto Then Manual',
+      startTime: fakeNow,
+      lifecycle: 'live',
+      utterances: [{ speaker: 'Alice', text: 'First pass', timestamp: '14:00:10' }],
+    });
+    await engine.upsertSession(sid, { lifecycle: 'left_call' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hookCalls.length, 1);
+
+    // Auto rejoin + leave sets pendingRerun=true, pendingManualRerun=false
+    await engine.upsertSession(sid, {
+      lifecycle: 'live',
+      utterances: [
+        { speaker: 'Alice', text: 'First pass', timestamp: '14:00:10' },
+        { speaker: 'Alice', text: 'Second pass', timestamp: '14:02:10' },
+      ],
+    });
+    await engine.upsertSession(sid, { lifecycle: 'left_call' });
+
+    // Manual fast re-summarize queued AFTER auto-rejoin must preserve full VALID_ENRICH_STAGES
+    const queued = await engine.runSessionHook(sid, {
+      enrichOptions: { stages: ['summarize'], preset: 'standup' },
+    });
+    assert.equal(queued.queued, true);
+    assert.deepEqual(queued.enrichOptions, {
+      stages: ['calendar', 'glossary', 'minutes', 'link', 'summarize'],
+      preset: 'standup',
+    });
+
+    // Finish Hook #1 and verify hookRunning never drops to false with pendingRerun=false while Hook #2 starts
+    runResolvers[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    const midDetail = await engine.getSession(sid);
+    assert.equal(midDetail.hookRunning, true);
+    assert.equal(hookCalls.length, 2);
+    assert.equal(
+      hookCalls[1].env.MEET_ENRICH_STAGES,
+      'calendar,glossary,minutes,link,summarize',
+    );
+    assert.equal(hookCalls[1].env.MEET_ENRICH_PRESET, 'standup');
+
+    runResolvers[1]();
+    await engine.waitForHooks();
+  });
 });

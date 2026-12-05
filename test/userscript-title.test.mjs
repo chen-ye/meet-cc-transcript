@@ -869,16 +869,91 @@ test('MeetDB history backfill syncs unsynced sessions and advances syncedUpdated
   panel.shadowRoot.getElementById('btn-sink-sync-history').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 30));
 
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].method, 'PUT');
-  assert.equal(requests[0].url, `http://127.0.0.1:27182/v1/sessions/${oldSessionId}`);
-  assert.equal(requests[0].body.lifecycle, 'backfill');
-  assert.equal(requests[0].body.title, 'Offline Retrospective');
-  assert.equal(requests[0].body.utterances.length, 1);
+  const putRequests = requests.filter((r) => r.method === 'PUT');
+  assert.equal(putRequests.length, 1);
+  assert.equal(putRequests[0].url, `http://127.0.0.1:27182/v1/sessions/${oldSessionId}`);
+  assert.equal(putRequests[0].body.lifecycle, 'backfill');
+  assert.equal(putRequests[0].body.title, 'Offline Retrospective');
+  assert.equal(putRequests[0].body.utterances.length, 1);
+  assert.equal(requests.some((r) => r.method === 'GET' && r.url === 'http://127.0.0.1:27182/v1/sessions'), true);
 
   const updatedStored = harness.idbSessions.get(oldSessionId);
   assert.equal(updatedStored.syncedUpdatedAt, 1794500600000);
   assert.equal(updatedStored.noteRelPath, 'Meetings/2026-11-12 Test.md');
+});
+
+test('Sync History forces upload of previously marked sessions and pulls backfilled titles from meet-sink', async (t) => {
+  const requests = [];
+  const untitledId = 'abc-defg-hij_1794500000000';
+  const titledId = 'klm-nopq-rst_1794500100000';
+  const harness = createSandboxHarness({
+    pathname: '/landing',
+    title: 'Google Meet',
+    requests,
+    indexedDBSeed: [
+      {
+        id: untitledId,
+        meetingCode: 'abc-defg-hij',
+        title: 'abc-defg-hij',
+        startTime: 1794500000000,
+        lastUpdated: 1794500600000,
+        syncedUpdatedAt: 1794500600000,
+        utteranceCount: 1,
+        utterances: [{ speaker: 'Alex', timestamp: '10:00:00', text: 'Line 1.' }]
+      },
+      {
+        id: titledId,
+        meetingCode: 'klm-nopq-rst',
+        title: 'Local Real Title',
+        startTime: 1794500100000,
+        lastUpdated: 1794500700000,
+        syncedUpdatedAt: 1794500700000,
+        utteranceCount: 1,
+        utterances: [{ speaker: 'Alex', timestamp: '10:05:00', text: 'Line 2.' }]
+      }
+    ]
+  });
+  t.after(() => harness.cleanup());
+
+  // Override GM_xmlhttpRequest to return backfilled GCal title on GET /v1/sessions
+  harness.sandbox.GM_xmlhttpRequest = (opts) => {
+    const parsedBody = opts.data ? JSON.parse(opts.data) : null;
+    requests.push({ method: opts.method, url: opts.url, body: parsedBody });
+    if (opts.method === 'GET' && opts.url.endsWith('/v1/sessions')) {
+      opts.onload?.({
+        status: 200,
+        responseText: JSON.stringify({
+          ok: true,
+          sessions: [
+            { sessionId: untitledId, meetingCode: 'abc-defg-hij', title: 'GCal Backfilled Sync' },
+            { sessionId: titledId, meetingCode: 'klm-nopq-rst', title: 'Should Not Overwrite Real Title' }
+          ]
+        })
+      });
+      return;
+    }
+    opts.onload?.({
+      status: 200,
+      responseText: JSON.stringify({
+        ok: true,
+        session: {
+          noteRelPath: 'Meetings/Test.md',
+          title: parsedBody?.title || 'Google Meet'
+        }
+      })
+    });
+  };
+
+  await new Promise((r) => setTimeout(r, 20));
+  const panel = harness.mockDocument.querySelector('meet-transcript-panel-v5');
+  panel.shadowRoot.getElementById('btn-sink-sync-history').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const putIds = requests.filter((r) => r.method === 'PUT').map((r) => r.body.sessionId);
+  assert.deepEqual(putIds.toSorted(), [untitledId, titledId].toSorted(), 'Sync History must force-sync all sessions even when syncedUpdatedAt === lastUpdated');
+
+  assert.equal(harness.idbSessions.get(untitledId).title, 'GCal Backfilled Sync');
+  assert.equal(harness.idbSessions.get(titledId).title, 'Local Real Title');
 });
 
 test('MeetDB migrates legacy localStorage meet_session_* snapshots to IndexedDB and purges them from localStorage', async (t) => {

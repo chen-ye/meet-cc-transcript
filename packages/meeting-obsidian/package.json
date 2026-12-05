@@ -1,0 +1,19 @@
+{
+  "name": "meeting-obsidian",
+  "version": "0.1.0",
+  "description": "Local Obsidian plugin for meeting enrichment controls and live progress.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node esbuild.config.mjs --production",
+    "build:dev": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.13",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.16.0",
+    "typescript": "^5.8.3"
+  }
+}

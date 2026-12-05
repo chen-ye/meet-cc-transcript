@@ -1,0 +1,769 @@
+/* Meeting Enrich — Obsidian Plugin Styles (Operate Mode, Native Theme Tokens) */
+
+.meet-enrich-host {
+  container-type: inline-size;
+  margin: 0.25rem 0 0.75rem;
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+  color: var(--text-normal);
+}
+
+.meet-enrich-host .is-hidden,
+.meet-enrich-modal .is-hidden {
+  display: none !important;
+}
+
+.meet-enrich-strip {
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  user-select: none;
+  overflow: hidden;
+}
+
+/* Main control bar (two balanced rows: status + utilities, then pipeline actions) */
+.meet-enrich-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.5rem 0.625rem;
+}
+
+.meet-enrich-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem 0.625rem;
+}
+
+.meet-enrich-status-cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem 0.5rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.meet-enrich-utility-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.meet-enrich-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-medium);
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+  white-space: nowrap;
+}
+
+.meet-enrich-pill-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background-color: var(--text-faint);
+}
+
+.meet-enrich-pill[data-tone='running'] {
+  border-color: color-mix(in srgb, var(--interactive-accent) 40%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-pill[data-tone='running'] .meet-enrich-pill-dot {
+  background-color: var(--interactive-accent);
+  animation: meet-enrich-pulse 1.4s ease-in-out infinite;
+}
+
+.meet-enrich-pill[data-tone='success'] {
+  border-color: color-mix(in srgb, var(--text-success) 38%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-success) 10%, var(--background-primary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-pill[data-tone='success'] .meet-enrich-pill-dot {
+  background-color: var(--text-success);
+}
+
+.meet-enrich-pill[data-tone='warning'] {
+  border-color: color-mix(in srgb, var(--text-warning) 42%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-warning) 12%, var(--background-primary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-pill[data-tone='warning'] .meet-enrich-pill-dot {
+  background-color: var(--text-warning);
+}
+
+.meet-enrich-pill[data-tone='error'] {
+  border-color: color-mix(in srgb, var(--text-error) 42%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-error) 12%, var(--background-primary));
+  color: var(--text-error);
+}
+
+.meet-enrich-pill[data-tone='error'] .meet-enrich-pill-dot {
+  background-color: var(--text-error);
+}
+
+.meet-enrich-pill[data-tone='offline'] {
+  border-color: var(--background-modifier-border);
+  background-color: var(--background-primary-alt);
+  color: var(--text-muted);
+}
+
+.meet-enrich-pill[data-tone='offline'] .meet-enrich-pill-dot {
+  background-color: var(--text-warning);
+}
+
+.meet-enrich-status-detail {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 24ch;
+  font-variant-numeric: tabular-nums;
+}
+
+.meet-enrich-model-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.45rem;
+  border-radius: var(--radius-s);
+  background-color: var(--background-primary-alt);
+  border: 1px solid var(--background-modifier-border);
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-muted);
+  white-space: nowrap;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Action buttons */
+.meet-enrich-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.meet-enrich-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  padding: 0.275rem 0.6rem;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--interactive-normal);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-medium);
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    color 150ms ease-out;
+}
+
+.meet-enrich-btn:hover:not(:disabled) {
+  background-color: var(--interactive-hover);
+  border-color: var(--background-modifier-border-hover);
+}
+
+.meet-enrich-btn:active:not(:disabled) {
+  background-color: var(--background-modifier-active-hover);
+}
+
+.meet-enrich-btn:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+
+.meet-enrich-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.meet-enrich-btn-primary {
+  background-color: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.meet-enrich-btn-primary:hover:not(:disabled) {
+  background-color: var(--interactive-accent-hover);
+  border-color: var(--interactive-accent-hover);
+  color: var(--text-on-accent);
+}
+
+.meet-enrich-btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.meet-enrich-btn-ghost:hover:not(:disabled) {
+  background-color: var(--background-modifier-hover);
+  border-color: transparent;
+  color: var(--text-normal);
+}
+
+.meet-enrich-btn-icon {
+  padding: 0.25rem;
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.meet-enrich-btn-icon:hover:not(:disabled) {
+  background-color: var(--background-modifier-hover);
+  border-color: transparent;
+  color: var(--text-normal);
+}
+
+.meet-enrich-btn-compact {
+  padding: 0.2rem 0.5rem;
+}
+
+.meet-enrich-btn-icon-slot,
+.meet-enrich-chevron-slot,
+.meet-enrich-inline-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.meet-enrich-btn-icon-slot svg,
+.meet-enrich-chevron-slot svg,
+.meet-enrich-btn-icon svg,
+.meet-enrich-banner-icon svg,
+.meet-enrich-inline-icon svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.meet-enrich-chevron-slot {
+  transition: transform 160ms ease-out;
+}
+
+.meet-enrich-options-toggle[aria-expanded='true'] {
+  background-color: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.meet-enrich-options-toggle[aria-expanded='true'] .meet-enrich-chevron-slot {
+  transform: rotate(180deg);
+}
+
+/* Conditional inline banner (edit conflict / error) */
+.meet-enrich-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.625rem;
+  border-top: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+}
+
+.meet-enrich-banner[data-tone='warning'] {
+  background-color: color-mix(in srgb, var(--text-warning) 9%, var(--background-secondary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-banner[data-tone='warning'] .meet-enrich-banner-icon {
+  color: var(--text-warning);
+}
+
+.meet-enrich-banner[data-tone='error'] {
+  background-color: color-mix(in srgb, var(--text-error) 9%, var(--background-secondary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-banner[data-tone='error'] .meet-enrich-banner-icon {
+  color: var(--text-error);
+}
+
+.meet-enrich-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.meet-enrich-banner-text {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+/* Collapsible options drawer */
+.meet-enrich-options {
+  border-top: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary-alt);
+  padding: 0.625rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.meet-enrich-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem 0.75rem;
+}
+
+.meet-enrich-opt-field,
+.meet-enrich-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.meet-enrich-opt-field label,
+.meet-enrich-field label {
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-medium);
+  color: var(--text-muted);
+}
+
+.meet-enrich-select,
+.meet-enrich-input,
+.meet-enrich-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.3rem 0.5rem;
+  border-radius: var(--input-radius, var(--radius-s));
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-modifier-form-field);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-small);
+  line-height: 1.4;
+  user-select: text;
+}
+
+.meet-enrich-select:focus-visible,
+.meet-enrich-input:focus-visible,
+.meet-enrich-textarea:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+  border-color: var(--background-modifier-border-focus);
+}
+
+.meet-enrich-custom-model {
+  margin-top: 0.25rem;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+.meet-enrich-textarea {
+  resize: vertical;
+  min-height: 3.25rem;
+}
+
+.meet-enrich-options-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.25rem;
+  border-top: 1px solid color-mix(in srgb, var(--background-modifier-border) 60%, transparent);
+}
+
+.meet-enrich-config-hint {
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-faint);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+/* Narrow pane responsiveness via container queries */
+@container (max-width: 520px) {
+  .meet-enrich-top-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .meet-enrich-utility-actions,
+  .meet-enrich-actions {
+    justify-content: flex-start;
+  }
+
+  .meet-enrich-options-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Modals */
+.meet-enrich-modal {
+  font-family: var(--font-interface);
+}
+
+.meet-enrich-modal-wide {
+  width: min(720px, 92vw);
+}
+
+.meet-enrich-modal-title {
+  margin: 0 0 0.35rem;
+  font-size: 1.125rem;
+  font-weight: var(--font-semibold);
+  letter-spacing: -0.015em;
+  color: var(--text-normal);
+}
+
+.meet-enrich-modal-desc {
+  margin: 0 0 1rem;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.meet-enrich-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.meet-enrich-modal-error {
+  padding: 0.5rem 0.65rem;
+  border-radius: var(--radius-s);
+  border: 1px solid color-mix(in srgb, var(--text-error) 40%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-error) 10%, var(--background-secondary));
+  color: var(--text-error);
+  font-size: var(--font-ui-smaller);
+}
+
+.meet-enrich-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.meet-enrich-modal-actions .meet-enrich-btn {
+  padding: 0.4rem 0.85rem;
+  font-size: var(--font-ui-small);
+}
+
+/* Link Trace Modal */
+.meet-enrich-trace-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.meet-enrich-trace-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
+  gap: 0.4rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+}
+
+.meet-enrich-trace-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.meet-enrich-trace-metric-label {
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-muted);
+}
+
+.meet-enrich-trace-metric-value {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meet-enrich-trace-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.meet-enrich-trace-heading {
+  margin: 0;
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+}
+
+.meet-enrich-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.meet-enrich-trace-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+}
+
+.meet-enrich-trace-item-top,
+.meet-enrich-target-row,
+.meet-enrich-utterance-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+}
+
+.meet-enrich-relation-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  font-weight: var(--font-semibold);
+  border: 1px solid color-mix(in srgb, var(--interactive-accent) 35%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-secondary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-relation-badge[data-relation='contradicts_prior'],
+.meet-enrich-relation-badge[data-relation='blocks'] {
+  border-color: color-mix(in srgb, var(--text-error) 40%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-error) 12%, var(--background-secondary));
+  color: var(--text-error);
+}
+
+.meet-enrich-relation-badge[data-relation='supersedes_prior'],
+.meet-enrich-relation-badge[data-relation='duplicate_issue'] {
+  border-color: color-mix(in srgb, var(--text-warning) 42%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-warning) 12%, var(--background-secondary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-relation-badge[data-relation='resolves_reference'],
+.meet-enrich-relation-badge[data-relation='prior_decision'] {
+  border-color: color-mix(in srgb, var(--text-success) 38%, var(--background-modifier-border));
+  background-color: color-mix(in srgb, var(--text-success) 10%, var(--background-secondary));
+  color: var(--text-normal);
+}
+
+.meet-enrich-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-muted);
+}
+
+.meet-enrich-meta-stamp {
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+
+.meet-enrich-target-link,
+.meet-enrich-target-link-btn,
+.meet-enrich-target-title {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-medium);
+  color: var(--text-accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  text-decoration: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.meet-enrich-target-title {
+  color: var(--text-normal);
+  cursor: default;
+}
+
+.meet-enrich-target-link:hover,
+.meet-enrich-target-link-btn:hover {
+  color: var(--text-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.meet-enrich-evidence-quote {
+  padding: 0.45rem 0.6rem;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  font-size: var(--font-ui-smaller);
+  font-style: italic;
+  color: var(--text-normal);
+  user-select: text;
+}
+
+.meet-enrich-trace-rationale {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.meet-enrich-utterance-tag {
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) * 0.9);
+  font-variant-numeric: tabular-nums;
+  padding: 0.1rem 0.35rem;
+  border-radius: var(--radius-s);
+  background-color: var(--background-secondary);
+  color: var(--text-muted);
+}
+
+.meet-enrich-trace-details {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 0.5rem 0.7rem;
+  background-color: var(--background-secondary);
+}
+
+.meet-enrich-trace-details-summary {
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-medium);
+  color: var(--text-normal);
+  padding: 0.1rem 0;
+}
+
+.meet-enrich-trace-details-summary:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-s);
+}
+
+.meet-enrich-trace-details[open] .meet-enrich-trace-details-summary {
+  margin-bottom: 0.5rem;
+}
+
+.meet-enrich-empty-state {
+  padding: 1rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.meet-enrich-empty-state p {
+  margin: 0 0 0.5rem;
+}
+
+.meet-enrich-muted-note {
+  margin: 0;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.meet-enrich-mono-path {
+  font-family: var(--font-monospace);
+  font-size: calc(var(--font-ui-smaller) * 0.92);
+  color: var(--text-faint);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+/* Revision Confirmation Modal Preview */
+.meet-enrich-preview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+}
+
+.meet-enrich-preview-box {
+  max-height: 20rem;
+  overflow-y: auto;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  font-size: var(--font-ui-small);
+  line-height: 1.55;
+  user-select: text;
+}
+
+.meet-enrich-preview-box > :first-child {
+  margin-top: 0;
+}
+
+.meet-enrich-preview-box > :last-child {
+  margin-bottom: 0;
+}
+
+.meet-enrich-preview-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+/* Settings Tab */
+.meet-enrich-settings-url {
+  width: 18rem;
+  max-width: 100%;
+}
+
+@keyframes meet-enrich-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meet-enrich-pill[data-tone='running'] .meet-enrich-pill-dot {
+    animation: none;
+  }
+
+  .meet-enrich-btn,
+  .meet-enrich-chevron-slot {
+    transition: none;
+  }
+}
